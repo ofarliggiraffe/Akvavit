@@ -1,18 +1,16 @@
 # Akvavit
 
 A public fork of [Madeira](https://github.com/willfaust/Madeira), which runs
-Windows games on iPhone with FEX-Emu, Wine 11.4 and DXMT, with our own changes
+Windows games on iPhone with FEX-Emu, Wine 11.22 and DXMT (Madeira 0.3.2), with our own changes
 on top. The first game is **Railroad Tycoon 3**, and the device is an **iPhone
 Duo**. Personal details (device, team, accounts) are in `CLAUDE.local.md`,
 which is git-ignored.
 
-There are two apps (since 2026-11-01):
-- **Akvavit's own app** (`akvavit/Akvavit`, shown as "Akvavit"). Our code, on
-  Madeira's engine. This is where the work goes.
-- **Madeira's app** (`app/`, shown as "Madeira"). Madeira's app with our
-  hooks, kept for comparison.
-
-Both can be installed side by side. See "Akvavit's own app" below.
+There is one app, **Akvavit's own** (`akvavit/Akvavit`, shown as "Akvavit"):
+our code, on Madeira's engine. Madeira's own app (`app/`) is no longer kept or
+built (the user, 2026-12-24). Its files stay in the repository exactly as
+Madeira ships them, as the engine glue we use sits among them and untouched
+files merge easily.
 
 ## The repository is public: nothing personal goes in it
 
@@ -30,7 +28,9 @@ Both can be installed side by side. See "Akvavit's own app" below.
   flagged, remove it.
 - The check covers only what we add on top of Madeira: commits not in
   `refs/remotes/upstream/*`, files only we have (whole), and in Madeira's
-  files only findings its version (at the merge base) lacks. So the `upstream`
+  files only findings its version (at the merge base) lacks. While one of
+  Madeira's versions is being merged, that version is what everything is
+  compared with. So the `upstream`
   remote must exist (`setup.sh` adds it, with Madeira's tags under
   `upstream/tags/`). It also refuses staged changes to Madeira's binaries,
   which local builds rewrite (`AKVAVIT_ALLOW_BINARY=1` for a deliberate one).
@@ -65,13 +65,10 @@ Both can be installed side by side. See "Akvavit's own app" below.
 - Keep changes to Madeira's files small, so merges stay easy. Put the logic in
   new files under `akvavit/`, and only hook them in from Madeira's files, with
   an `Akvavit:` comment at each hook.
-- Keep Madeira's names (project, targets, scheme `Madeira`, `Madeira.app`).
-  Renaming them would conflict on every merge of `project.pbxproj`. Its
-  display name is "Madeira" again (it was "Akvavit" until 2026-11-01), so it
-  can be told apart from our own app on the device.
-- `akvavit/App` (app files), `akvavit/Tunnel` (the tunnel extension, target
-  `AkvavitTunnel`). New files are added in Xcode (the project file is ours to
-  edit now). Project paths to them start with `../akvavit/`.
+- `app/Madeira.xcodeproj` and the rest of Madeira's app are Madeira's: don't
+  change them. Our hooks in Madeira's files are listed in `PROVENANCE.md`.
+- `akvavit/App`: our code that hooks in Madeira's files call (compiled into
+  AkvavitKit). `akvavit/Tunnel`: the tunnel extension.
 - `app/Signing.xcconfig`: the base configuration of both projects (team and
   bundle ID placeholders, then `#include? "Signing.local.xcconfig"`).
   `MADEIRA_BUNDLE_IDENTIFIER` is Madeira's app's; `AKVAVIT_APP_BUNDLE_IDENTIFIER`
@@ -97,11 +94,11 @@ Both can be installed side by side. See "Akvavit's own app" below.
   `xcodebuild` (a library build that has to work for every user). When
   changing a submodule pin, stage it (`git add akvavit/vendor/…`); otherwise
   `git submodule update` goes back to the old commit.
-- `wine`: points to `ofarliggiraffe/wine`, branch `akvavit` (Madeira's pinned
-  Wine from `willfaust/wine` `madeira-lgpl`, plus our commits). In `wine/`,
-  `origin` = our fork, `upstream` = `willfaust/wine`. FEX, dxmt and
-  madeira-dock stay on Madeira's forks. FEX changes only with the user's OK
-  (see Decisions).
+- `wine`: points to `ofarliggiraffe/wine`, branch `akvavit`. Since 0.3.2 its
+  files are exactly those of the commit Madeira pins (`camhoc/wine`), with our
+  history kept. In `wine/`, `origin` = our fork, `upstream` = `willfaust/wine`.
+  FEX, dxmt and madeira-dock come from the forks Madeira's `.gitmodules` names
+  (`camhoc/…` since 0.3.0). FEX changes only with the user's OK (see Decisions).
 - `MADEIRA.md` is Madeira's README (renamed; `README.md` is ours).
 
 ## Akvavit's own app (`akvavit/Akvavit`)
@@ -396,19 +393,27 @@ Both can be installed side by side. See "Akvavit's own app" below.
 
 ## Updating Madeira
 
-Only deliberately, then a native rebuild and the device tests (JIT, RT3
-through Dock at 60 FPS, RT2, Portal).
+Only deliberately, and **only to released versions** (a `v…` tag; no nightlies
+or branches being prepared: the user, 2026-12-24). Then a native rebuild and the
+device tests (JIT, RT3 through Dock, RT2, Portal, AoE II HD, Skyrim, Anno 1602).
+Back up the phone's `Documents/wine` and the working app first.
 
-1. `git fetch upstream && git merge upstream/main` on `akvavit`; resolve
-   conflicts. `README.md` conflicts whenever Madeira changes its README: keep
-   ours (`git checkout --ours README.md`), and refresh `MADEIRA.md` with
-   `git show upstream/main:README.md > MADEIRA.md`.
-2. If upstream moved the `wine` pointer: in `wine/`, `git fetch upstream &&
-   git merge upstream/madeira-lgpl` on `akvavit`. If `unix_thunks.c`
-   conflicts, take upstream's and run `akvavit/scripts/regen-opengl-thunks.sh`.
-   Check the new commits, push `wine`'s `akvavit` (on the user's OK), and
-   commit the pointer.
-3. The same for the StikJIT pins if needed.
+1. `git fetch upstream`, then merge the tag `refs/remotes/upstream/tags/v…` on a
+   new branch. Take Madeira's side everywhere except our hooks
+   (`PROVENANCE.md`). Keep our `README.md`; refresh `MADEIRA.md` from Madeira's
+   README. Reset rebuilt binaries before merging.
+2. `wine/`: `git merge -s ours --no-commit <Madeira's pinned commit>`, then
+   `git read-tree -m -u HEAD <that commit>`, so its files are exactly
+   Madeira's. A normal merge silently kept two versions of the same fix.
+3. `git submodule sync` for FEX, dxmt and madeira-dock, then update them (source
+   `tools/build/rpmalloc-mirror.sh` first: FEX pins an rpmalloc commit that
+   only exists there).
+4. Type-check AkvavitKit before building: Madeira's helper files refer to more
+   of its app each time, and `Shims.swift` needs a stand-in for each. New native
+   files that Wine's unix side calls go into `project.yml`.
+5. Check that nothing of Madeira's log upload got in: the app binary must not
+   contain `workers.dev`.
+6. Clear Wine's, FEX's and DXMT's build folders before the native build.
 
 ## Decisions
 
@@ -463,6 +468,7 @@ through Dock at 60 FPS, RT2, Portal).
   - Valve's client files are SHA-256 pinned;
   - Madeira Dock passes the token to Steam in Wine through a protected,
     one-use file (readable by Windows programs in that session, as on a PC).
+  Madeira 0.3's newer Steam code has not been reviewed again.
   `akvavit/App/AkvavitSteamPoll.swift` keeps the sign-in polling alive while the app is in the
   background (approving in the Steam app used to end it).
 - **How others install Akvavit** (the user, 2026-11-03): an unsigned IPA,
@@ -489,22 +495,39 @@ through Dock at 60 FPS, RT2, Portal).
   third-party anisette servers. Xcode signing with a paid account lasts a
   year.
 
-## Madeira facts verified from its source (commit c2c1b03)
+## Madeira facts verified from its source
+
+Written against Madeira of October 2026 (commit c2c1b03) unless they say
+otherwise. **Since 0.3.2, Madeira has its own version of these fixes of ours,
+and ours are gone:** 32-bit OpenGL pointers, the 16 KB image fix, the C
+runtimes' delay imports, the per-process directory cache, Steam's shared
+redistributables, and the install scripts' "Registry" values. Their sections
+below stay as background. **Still ours:** colour depths, `NtMapViewOfSection`,
+`.cmd` installers and supplied runtimes, "Copy Folders", 32-bit MFC, the VPN,
+sign-in polling.
+
+- Madeira's app uploads game logs unless turned off (`CrashReports`,
+  `LogOutbox`). Akvavit doesn't compile that code (0.3.2).
+- Madeira has its own 16- and 8-bit modes since 0.3.0, off by default
+  (`MADEIRA_VMODE_DEPTHS`) and always reporting 32 bits as the current depth, so
+  ours stay for RT2.
+- FEX has x86 hardware breakpoints since 0.3.0 (`MADEIRA_EC_DEBUG_REGS`, on by
+  default), which Age of Empires II DE was parked for. Not tried yet.
 
 - A SwiftUI app with a generated scene manifest, so the iOS 27 UIScene
   requirement is met. Deployment target 17.0, helper extension 26.0.
 - **D3D8 and DirectDraw** are Wine's own modules, drawn through wined3d →
   OpenGL → Zink → MoltenVK → Metal. Both DLL farms include them, but this path
-  is unverified on a device. D3D9, 10 and 11 go through DXMT.
-- **32-bit (WoW64) guest memory lives in a window at `0x7100000000`.** Unix-side
-  code must convert 32-bit guest pointers with `ios_wow_host_ptr()`
+  runs RT2 and RT3 on the Duo. D3D9, 10 and 11 go through DXMT.
+- **32-bit (WoW64) guest memory lives in a window at `0x7100000000`.** (Correction, 2026-12-24: Madeira's fix for this was already in its
+  `patches/wine-opengl-winios.patch` when we forked, but had to be applied by
+  hand.) Unix-side code must convert 32-bit guest pointers with `ios_wow_host_ptr()`
   (`wine/include/wine/unixlib.h`). Madeira did that for the hand-written
   unixlibs, but not for opengl32's generated thunks, so 32-bit OpenGL (and with
   it D3D8 through wined3d) crashed in `wow64_thread_attach`. Our Wine fixes
   opengl32 in three commits:
   - the generator `make_opengl`;
-  - its regenerated output `unix_thunks.c`, recreated with
-    `akvavit/scripts/regen-opengl-thunks.sh`;
+  - its regenerated output `unix_thunks.c`;
   - the hand-written spots (`unix_private.h`, `unix_wgl.c`).
 
   The client handles `HGLRC`, `HPBUFFERARB` and `GLsync` are pointers to
@@ -665,7 +688,8 @@ through Dock at 60 FPS, RT2, Portal).
     Visual C++ and DirectX installers, `depotfromapp` + `sharedinstall`).
     Madeira's downloader skipped them, so 228980 had no record and Valve's
     client refused the launch (error 17: "Steam is installing content this
-    game needs…" for ever). `AkvavitSteamRedist.swift` downloads them before
+    game needs…" for ever). (Madeira's own downloader does this since 0.3; our
+    `AkvavitSteamRedist.swift` is gone.) They are downloaded before
     a game's download or Repair, as 228980's own install in
     `common/Steamworks Shared`, and the game's record lists them as
     `SharedDepots`.
@@ -739,8 +763,6 @@ through Dock at 60 FPS, RT2, Portal).
   Addressing capabilities on an explicit App ID. A wildcard profile can't
   reserve the guest memory window.
 - Build **Debug**. Madeira says Release builds have crashed the guest.
-- Madeira ships no scheme files. Xcode only auto-creates
-  `MadeiraJITHelper`, so we commit a shared `Madeira` scheme.
 - `GuestDisplay.screen` reads `UIScreen.main` once and caches it, which is
   wrong on the Duo (see below).
 - JIT: on TXM devices, the debugger must prepare each RX region through a
@@ -806,61 +828,6 @@ through Dock at 60 FPS, RT2, Portal).
   0.25 s hold) is a left-button drag from the original point, so RTS box
   selection works. A two- or three-finger tap is a right or middle click, and
   a two-finger drag is the wheel (`ContentView.swift`, `touchMode*`).
-- **Game type and per-game controls** (`akvavit/App/AkvavitGameControls.swift`):
-  - Each library game has a type: User (default, `gameType` nil), Strategy
-    or FPS. Each type has defaults: pointer mode, sensitivities, and an
-    on-screen layout (FPS: the built-in "FPS keyboard & mouse",
-    `builtin.akvavit.fps`).
-  - User's defaults are the global `InputSettings` (`madeira-input.json`,
-    Settings › Pointer) and the shared layout.
-  - A game stores only pointer values that differ from its type's defaults
-    (`pointerMode`, `sensAbs`, `sensRel`). Choosing a type resets the game's
-    pointer and layout.
-  - During a library session `InputSettings` holds the game's values and
-    doesn't write its file (`holdsInputFile`). `finish()` brings the global
-    values back.
-  - Madeira's touch layout was already per game (`LibraryEntry.controls`).
-    Games also store their layout only when it differs from the type's.
-  - **Settings › Controls** (`AkvavitControlsSettings.swift`, in place of
-    Settings › Pointer):
-    - Layouts: Madeira's named layouts (`ControlPresetsModel`; its
-      `change(_:)` is our hook for saving). New, edit, rename (delete + save
-      under the same id), duplicate, delete.
-    - Built-in layouts can be edited too. Their edits are kept in
-      `Documents/akvavit-builtin-layouts.json` (`AkvavitBuiltInLayouts`) and
-      laid over `ControlPresetStore.builtIns`, which is computed now. Reset
-      removes them.
-    - User, Strategy, FPS: pointer settings, which layout, whether the
-      controls show (`Documents/akvavit-control-defaults.json`).
-  - **The editor outside a game** (`AkvavitLayoutEditor.swift`) is Madeira's
-    in-game editor on the shared working copy, set aside and restored
-    afterwards. `TouchControlsOverlay` draws it in either orientation, over
-    `AkvavitEditorBackdrop`.
-  - **Nothing in a game changes the defaults or the named layouts.** Madeira's
-    `editingEnded` would write a game's edit back into its named layout;
-    `editsStayWithGame` makes it the game's own copy instead (except a layout
-    just created empty).
-  - **Button labels and sticky modifiers** (`AkvavitControlLabels.swift`):
-    `AkvavitKeyNames` names the keys Madeira's `keyLabel` left in hex (F1 was
-    "70"). `TouchControl.customLabel` and `TouchControl.sticky` are set in the
-    mapping panel's row (`AkvavitControlLabelRow`), which also deletes the
-    control (the red badge on the button is gone). A sticky Ctrl, Shift or Alt
-    button presses its key at the tap and keeps it down until the next key
-    button is released (Ctrl, then 1: a control group in AoE II HD); mouse
-    taps leave it down, a second tap releases it. An earlier try, a key
-    button with modifiers sent together ("Ctrl+1"), did not reach AoE II HD
-    and was removed. Touch only; a controller button presses the key as an
-    ordinary one. The panel's text field makes the controls window key while
-    typing (it is never key otherwise). The user prefers words over symbols
-    in the UI.
-  - Planned: a Strategy layout, and the type chosen automatically from
-    Steam's genres.
-- Madeira's host test `tests/host/check-control-presets.py` compiles part of
-  `TouchControlPresets.swift`, so it carries stubs for `AkvavitGameControls`
-  and `AkvavitBuiltInLayouts`. Three host tests (`check-jit-method`,
-  `check-onboarding`, `check-jit-network`) fail since our signing,
-  setup-screen and tunnel commits; they still expect Madeira's originals.
-  `check-dock-contract` fails on Madeira's base too.
 - **Every Wine process runs in the one app process, so Wine's static state in
   the unix side is shared between processes** (RT2 and the Steam client
   through Dock, for example). State that upstream Wine keeps per process
@@ -907,8 +874,9 @@ through Dock at 60 FPS, RT2, Portal).
   user fixes that in Xcode → Settings → Apple Accounts. Window IDs
   (`windowtab-*`) change when the project is reopened, so list workspaces
   again.
-- The built app is `Madeira.app` in DerivedData's `Debug-iphoneos`, next to
-  `MadeiraJITHelper.appex`. Don't pick the helper.
+- A Homebrew Meson update makes DXMT's old build folders unusable ("Build
+  directory has been generated with Meson version…"): delete `dxmt/build-*`
+  folders (not the tracked `build-*.txt`) and build again.
 
 ## iPhone Duo
 
@@ -938,10 +906,10 @@ through Dock at 60 FPS, RT2, Portal).
 
 ## Toolchain
 
-- Xcode 27.2 (iOS 27.2 SDK, since 2026-11-01), with Homebrew, cmake, ninja,
+- Xcode 27.3 (iOS 27.3 SDK, since 2026-12-24), with Homebrew, cmake, ninja,
   meson, Rust (Homebrew rustup) and XcodeGen.
 - Build with the Xcode MCP tools (`BuildProject`), not `xcodebuild`. Re-select
-  the scheme (**Akvavit**, or **Madeira** for Madeira's app) and the device
+  the scheme (**Akvavit**) and the device
   before every build, and check the built binary's timestamp before installing.
 - Install without launching:
   `xcrun devicectl device install app --device <UDID> <path>.app`
