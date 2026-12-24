@@ -16,9 +16,6 @@ public struct GameDownload: Equatable, Sendable {
     public var doneBytes: UInt64
     public var totalBytes: UInt64
     public var bytesPerSecond: Double
-    /// Files other games share (Steam's redistributables), which come before
-    /// the game; usually only checked.
-    public var sharedFiles = false
 
     static let waiting = GameDownload(phase: .waiting, fraction: 0, doneBytes: 0, totalBytes: 0, bytesPerSecond: 0)
 }
@@ -197,18 +194,14 @@ public final class Downloads {
         // the Live Activity. The progress carries the percentage.
         let waiting = queue.count - 1
         var subtitle: String
-        if download.sharedFiles {
-            subtitle = "Steam's shared files"
-        } else {
-            switch download.phase {
-            case .downloading: subtitle = "Downloading"
-            case .finishing: subtitle = "Finishing"
-            case .checking: subtitle = "Checking files"
-            default: subtitle = "Preparing"
-            }
+        switch download.phase {
+        case .downloading: subtitle = "Downloading"
+        case .finishing: subtitle = "Finishing"
+        case .checking: subtitle = "Checking files"
+        default: subtitle = "Preparing"
         }
         if waiting > 0 { subtitle += " · \(waiting) more waiting" }
-        let gameProgress = !download.sharedFiles && (download.phase == .downloading || download.phase == .finishing)
+        let gameProgress = download.phase == .downloading || download.phase == .finishing
         DownloadActivity.shared.update(job: gameID, title: "Downloading " + name(gameID), subtitle: subtitle,
                                        fraction: gameProgress ? download.fraction : 0)
     }

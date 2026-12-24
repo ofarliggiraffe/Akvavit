@@ -12,7 +12,7 @@
 #   6. checks everything of ours for personal information.
 #
 # Then run akvavit/scripts/build-native.sh, and build the "Akvavit" scheme
-# (akvavit/Akvavit/Akvavit.xcodeproj) or the "Madeira" scheme (app/Madeira.xcodeproj) in Xcode.
+# (akvavit/Akvavit/Akvavit.xcodeproj) in Xcode.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -54,6 +54,11 @@ fi
 git -C "$ROOT" fetch upstream
 
 log "Checking out the submodules at their pinned commits"
+# FEX pins an rpmalloc commit that is only kept in another repository.
+# shellcheck disable=SC1091
+source "$ROOT/tools/build/rpmalloc-mirror.sh"
+# The addresses in .gitmodules may have changed since the last run.
+git -C "$ROOT" submodule sync --recursive
 git -C "$ROOT" submodule update --init --recursive
 
 log "Writing app/Signing.local.xcconfig from local.config"

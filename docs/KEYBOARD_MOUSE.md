@@ -45,8 +45,10 @@ doing in it. Input reaches the program only while it has focus:
 - **Keyboard:** no other text input is first responder, for example a text
   field in the app. The game view's own text bridge counts as the program's.
 - **Mouse:** the pointer is over the game view (iPad, where UIKit reports the
-  pointer's position); or, where it does not (iPhone AssistiveTouch), the last
-  click or tap in the app's window landed on the game view; or pointer lock is
+  pointer's position); or, on iPhone (AssistiveTouch), the last click or tap in
+  the app's window landed on the game view. iPhone ignores hover for focus even
+  when AssistiveTouch reports it: its hover ends whenever the pointer stops at a
+  screen edge while GCMouse deltas keep coming, which dropped mouse-look there; or pointer lock is
   on; or a button that went down on the game view is still held (a drag that
   leaves the view keeps the mouse until the button is released).
 - **Right stick controls mouse:** the "always required" part.
@@ -201,7 +203,32 @@ that iPadOS granted it. A request alone is not proof of containment; see
   captures the mouse. The lock is released as soon as the program shows a
   cursor, when the program loses focus, and when the program stops draining
   the mouse (no report for 2 s while the mouse moves, e.g. it exited).
-  `MADEIRA_POINTER_AUTOLOCK=0` turns this off.
+  `MADEIRA_POINTER_AUTOLOCK=0` turns this off; a game's
+  `MADEIRA_POINTER_HIDDEN_ABSOLUTE=1` keeps it off and the motion absolute.
+- **A program that reads mouse motion:** the Wine server reports how the
+  program in front reads the mouse. One that reads raw input without legacy
+  messages or captures it (DirectInput 8 in exclusive mode) is turning, not
+  pointing: it gets relative motion and the
+  automatic lock even while its Windows cursor shows, and that cursor is not
+  drawn. Without this, on an iPad whose pointer iPadOS does not lock
+  (`actual=0`), the program followed the iOS pointer's position and stopped
+  turning at the screen edge. Any raw mouse registration counts only for a
+  game whose config has `env.MADEIRA_POINTER_RAW_LOOK = 1`: SDL registers one
+  only while its relative (mouse-look) mode is on, so Counter-Strike 2, which
+  keeps its arrow up in a match, has it in its recommended settings; other
+  engines may keep one in their menus. A low-level mouse hook counts only with
+  that line too: Wine's DirectInput 7 and older keeps one for any acquired
+  mouse, also in menus that point with the Windows cursor. `MADEIRA_POINTER_READER=0` ignores the
+  reader. The `[hwinput] program reads the mouse by:` line logs each change.
+- **When iPadOS refuses:** iPadOS grants the lock only to an app running in
+  Full Screen Apps (Settings > Multitasking & Gestures). In Windowed Apps or
+  Stage Manager it answers `actual=0`: the hidden iPad pointer drifts off the
+  game's own arrow and reaches the screen edges, where iPadOS shows its status
+  bar and Control Center. When a request is still refused 1.5 s later while
+  Madeira is in front, the game shows "Mouse leaving the game? In iPad
+  Settings > Multitasking & Gestures, choose Full Screen Apps." for 10 s, once per game
+  (`[hwinput] pointer lock refused notice shown`). It goes away at once if the
+  lock is granted. `MADEIRA_POINTER_LOCK_NOTICE=0` turns it off.
 - **Relative pointer mode:** the existing Relative toggle also selects relative
   hardware mouse motion and automatic lock. It does not need a cursor report
   from the game. A desktop game that hides its cursor also keeps its automatic
@@ -258,11 +285,17 @@ and restart to enable the fixes again. The same switch is listed in Settings > A
 | --- | --- | --- |
 | `MADEIRA_MOUSE_ROUTING` | on | `0`: restore the previous mouse routing and pointer-lock behaviour; restart Madeira. |
 | `MADEIRA_HWINPUT` | on | `0`: no keyboard/mouse bridging, pointer recognisers, touch filter, drawn cursor, lock or right-stick mouse; the app behaves as before this change (the Info.plist key stays). |
+| `MADEIRA_XCTEST_TYPING` | off | `1`: while the library keyboard is first responder, UIKit owns typing and raw GCKeyboard is suppressed. Done restores raw gameplay input. For verified XCTest automation only. |
 | `MADEIRA_INPUT_FOCUS` | on | `0`: keyboard and mouse reach the program whatever has focus in the app (still not while the app is inactive). |
 | `MADEIRA_DIRECT_CURSOR` | on | `0`: no cursor is drawn on the game view, motion stays relative there and the pointer never locks by itself; the driver reports nothing. |
 | `MADEIRA_POINTER_ABSOLUTE` | on | `0`: the program's cursor never follows the pointer's position; all motion is relative. |
 | `MADEIRA_POINTER_LOCK` | on | `0`: never lock the pointer; no lock button, Ctrl+Alt+P is sent to the program. |
 | `MADEIRA_POINTER_AUTOLOCK` | on | `0`: lock only by hand (Ctrl+Alt+P or the lock button). |
+| `MADEIRA_POINTER_LOCK_NOTICE` | on | `0`: no notice when iPadOS refuses the pointer lock. |
+| `MADEIRA_LOGI_SIDE_BUTTONS` | on | `0`: a Logitech mouse's side buttons stay as the mouse sends them (some only click on release), and Madeira never uses Bluetooth. |
+| `MADEIRA_POINTER_HIDDEN_ABSOLUTE` | off | `1` (a game's own config): the program's cursor follows the pointer's position even while the program hides it, and the pointer never locks by itself. For a game that draws its own cursor at the cursor position, where relative motion lags the pointer and stops short of the screen edges. |
+| `MADEIRA_POINTER_READER` | on | `0`: how the program reads the mouse is ignored; a program that shows its cursor follows the pointer's position even while it reads raw or hooked mouse motion. |
+| `MADEIRA_POINTER_RAW_LOOK` | off | `1` (a game's own config): while the program has raw mouse input registered at all, or a low-level mouse hook, it gets relative motion and the automatic lock, and its cursor is not drawn. For an SDL game that leaves its Windows cursor up during mouse-look (Counter-Strike 2's recommended settings). |
 | `MADEIRA_NAV_KEYS_E0` | on | `0`: the driver's previous extended-key flags for the navigation keys. |
 
 ## Logs
@@ -351,3 +384,15 @@ The Unicode contract is described in Microsoft's
 [KEYBDINPUT reference](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-keybdinput).
 Apple documents explicit keyboard paste intent in its
 [UIPasteboard reference](https://developer.apple.com/documentation/uikit/uipasteboard).
+
+### XCTest typing with a connected hardware keyboard
+
+Ordinary DeviceKit `device.io.keys` uses UIKit typing, which does not establish
+GCKeyboard delivery. To automate a game with that route, opt in through the
+existing per-game config: `env.MADEIRA_XCTEST_TYPING = 1` (build22 or later).
+Open the library keyboard, focus the intended guest field, send synthetic keys,
+and verify a harmless mixed-case fixture, Backspace and Tab before credentials.
+Close the keyboard with Done before gameplay. The mode selects one typing owner
+only while that responder is active; default hardware input is unchanged.
+It is an automation transport choice, not a fix for unexplained DirectInput loss.
+Do not use its success as evidence that physical keyboard input is repaired.

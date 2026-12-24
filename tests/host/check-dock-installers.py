@@ -51,16 +51,43 @@ madsync = (root / 'build/madsync/madsync.c').read_text(encoding='utf-8')
 
 # ------------------------------------------------------------------ static rules
 lower = installers.lower()
-require(not any(n in lower for n in ('dxsetup', 'vcredist', 'vc_redist', 'dotnetfx', 'dxwebsetup', 'physx', 'ndp4')),
-        'no redistributable names: nothing is decided by program name')
+# Two documented exceptions: .NET Framework setups (isDotNetFramework, env.MADEIRA_INSTALL_SKIP_DOTNET), which do
+# not finish under Wine's own .NET, and the DirectX redistributable (isDirectXRedist, env.MADEIRA_INSTALL_SKIP_DIRECTX),
+# which ended with -9 on device and whose files Wine has its own of. Outside those two functions (and comments) no
+# name decides anything.
+named = re.sub(r'nonisolated static func (isdotnetframework|isdirectxredist)\(.*?\n    \}\n', '', lower, flags=re.S)
+# Third exception: the installers of a launcher several games share (sharedLauncherInstallers,
+# env.MADEIRA_INSTALL_SKIP_LAUNCHER).
+named = re.sub(r'    /// the installers of a launcher that several games share.*?\n    \]\n', '', named, flags=re.S)
+named = '\n'.join(line for line in named.splitlines() if not line.lstrip().startswith('//'))
+dx = re.search(r'nonisolated static func isdirectxredist\(.*?\n    \}\n', lower, flags=re.S)
+require('func isdotnetframework' in lower and 'dotnetfx' not in named and
+        dx is not None and 'dxsetup.exe' in dx.group(0) and 'vcredist' not in dx.group(0) and
+        not any(n in named for n in ('dxsetup', 'vcredist', 'vc_redist', 'dxwebsetup', 'physx', 'ndp4')),
+        'no redistributable names: nothing is decided by program name, except the .NET Framework and DirectX setups '
+        '(redist-name-exception-v2)')
+require('ubisoft' not in named and 'static let sharedlauncherinstallers' in lower, 'the shared launcher table is the only place that names a launcher')
+require('provided: { skipLauncher && installsPresentLauncher($0, drive: drive) })' in installers and
+        'try SteamInstallScripts.mark(provided, prefix: prefix)' in installers and
+        '[.done, .provided, .pending, .limit].contains($0.status)' in installers,
+        'prepare plans a present launcher\'s installer as provided, records it done and counts it as a third-party install')
+bridge = (app / 'WineProcessBridge.m').read_text(encoding='utf-8')
+require('sessionEnv: ["MADEIRA_APC_BUSY_QUEUE": "1"]' in installers and 'launcherSessionEnv = launcherLines(found)' in installers and
+        'where DockInstallers.launcherSessionEnv[name] == nil { unsetenv(name) }' in content and
+        'unsetenv("MADEIRA_APC_BUSY_QUEUE");' in bridge,
+        'a game whose script runs a shared launcher gets its session lines, cleared at the end')
 require('SteamSignIn.flag(name, default: true)' in installers, 'every installer switch defaults on and reads env.NAME')
 for switch in ('MADEIRA_DOCK_INSTALLERS', 'MADEIRA_INSTALL_DEFAULT_KEY', 'MADEIRA_DOCK_INSTALL_CHOICE',
-               'MADEIRA_DOCK_INSTALL_SCM', 'MADEIRA_DOCK_INSTALL_SERVER_SYNC', 'MADEIRA_DOTNET_FUSION'):
+               'MADEIRA_DOCK_INSTALL_SCM', 'MADEIRA_DOCK_INSTALL_SERVER_SYNC', 'MADEIRA_DOTNET_FUSION',
+               'MADEIRA_INSTALL_SKIP_DOTNET', 'MADEIRA_INSTALL_SKIP_DIRECTX', 'MADEIRA_INSTALL_SKIP_MESSAGE', 'MADEIRA_DOCK_INSTALL_REGISTRY',
+               'MADEIRA_INSTALL_ALL_LIBRARIES', 'MADEIRA_INSTALL_DRIVE_LINKS',
+               'MADEIRA_INSTALL_SKIP_LAUNCHER', 'MADEIRA_INSTALL_LAUNCHER_REGISTRY'):
     require(f'flag("{switch}")' in installers, f'switch {switch} is read')
 require('reg.exe' not in installers, 'the batch never writes the registry (no reg.exe in the bundle)')
 require(content.count('setenv("MADEIRA_MADSYNC_SESSION", "0", 1)') == 1 and
-        re.search(r'if DockInstallers\.serverSync \{\n\s*setenv\("MADEIRA_MADSYNC_SESSION", "0", 1\)', content) and
-        'unsetenv("MADEIRA_MADSYNC_SESSION")' in content, 'madsync is turned off only for a Dock start that runs installers')
+        re.search(r'if DockInstallers\.serverSync \|\| scmServerSync \{\n\s*setenv\("MADEIRA_MADSYNC_SESSION", "0", 1\)', content) and
+        'unsetenv("MADEIRA_MADSYNC_SESSION")' in content,
+        'madsync is turned off only for a Dock start that runs installers or starts the service manager')
 for name, text in [('MadeiraDock.swift', dock), ('MadeiraDockView.swift', view)]:
     require('MADEIRA_MADSYNC_SESSION' not in text, f'{name}: does not touch the madsync session switch')
 start = content.index('private func startDock(')
@@ -89,7 +116,6 @@ require('[dock-reset]' in installers and 'still running' in installers and 'last
 game_src = dock[dock.index('/// A game Steam\'s client has installed'):dock.index('/// Madeira Dock: a small headless host')]
 stubs = r'''
 import Foundation
-@MainActor final class WineMonoModel { static var available: Bool { false } }   // Akvavit: AkvavitInstallScripts.available
 #if canImport(Glibc)
 import Glibc
 #else
@@ -98,10 +124,25 @@ import Darwin
 enum SteamSignIn {
     static func flag(_ name: String, default fallback: Bool) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
 }
+// rockstar-pipe-timeout: RockstarPipeTimeout.write (not exercised here) reads these
+enum GameProfile { static func parse(_ text: String) -> [String: String] {
+    let p = text.components(separatedBy: " = ")
+    return p.count == 2 ? [p[0]: p[1]] : [:]
+} }
+func wine_process_is_running() -> Int32 { 0 }
+func wineserver_is_running() -> Int32 { 0 }
 enum MadeiraConfig {
     nonisolated(unsafe) static var values: [String: String] = [:]
     static func get(_ key: String) -> String? { values[key] }
+    // DockInstallers.separateSession reads the game's own lines by default
+    nonisolated(unsafe) static var gameValues: [String: String] = [:]
+    static func gameValue(_ key: String) -> String? { gameValues[key] }
     static var gameURL: URL? { nil }
+    // DockGameSession.swift (compiled with the production installers for isMicrosoftKey)
+    static func flag(_ name: String, fallback: Bool = true) -> Bool { getenv(name).map { String(cString: $0) != "0" } ?? fallback }
+    static func parse(_ text: String) -> [String: String] { [:] }
+    // cfg-lossy-ini-utf16: the production readers go through readText (lossy UTF-8)
+    static func readText(_ url: URL) -> String? { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } }
 }
 struct LogEntry { enum Level { case info, success, error, debug } }
 @MainActor final class LogStore {
@@ -109,7 +150,15 @@ struct LogEntry { enum Level { case info, success, error, debug } }
     var lines: [String] = []
     func log(_ message: String, level: LogEntry.Level = .info) { lines.append(message) }
 }
-enum MadeiraDock { static let executable = "C:\\windows\\system32\\dockhost.exe" }
+enum MadeiraDock {
+    static let executable = "C:\\windows\\system32\\dockhost.exe"
+    // dock-physx-libraries: no other Steam libraries in the fixture (found() takes extraLibraries)
+    static func steamLibraries(drive: URL) -> [String] { [] }
+}
+enum ExternalDrives {
+    static var steamLibraries: [String] { [] }
+    static func externalRoot(for relative: String, cached: Bool = false) throws -> (root: URL, identity: String?)? { nil }
+}
 ''' + game_src
 
 checks = r'''
@@ -184,31 +233,52 @@ func pe(_ url: URL, machine: UInt16) throws {
         require(SteamInstallScripts.keys(runtime.run) == ["Software\\Valve\\Steam\\Apps\\7000", "Software\\Wow6432Node\\Valve\\Steam\\Apps\\7000"], "both registry views")
         require(SteamInstallScripts.keys(SteamInstallRun(name: "u", hive: .user, key: "Software\\X", value: 1)) == ["Software\\X"], "HKCU: one view")
         require(SteamInstallScripts.entries(script: Data(script.utf8), appID: 0).count == 1, "invalid app IDs add nothing")
-        // Akvavit (akvavit/App/AkvavitInstallScripts.swift): Steam's Visual C++ 2015-2022 scripts run .cmd wrappers.
-        let wrapper = DockInstallScripts.processes(script: Data("""
-        "InstallScript" { "Run Process" { "x86 14.0" { "HasRunKey" "HKEY_LOCAL_MACHINE\\\\Software\\\\Valve\\\\Steam\\\\Apps\\\\CommonRedist\\\\vcredist\\\\2015"
-            "process 1" "%INSTALLDIR%\\\\_CommonRedist\\\\vcredist\\\\2015\\\\Microsoft Visual C++ 2015 x86.cmd" } } }
-        """.utf8), installDir: "C:\\Steam\\steamapps\\common\\Steamworks Shared")
-        require(wrapper.map(\.executable) == ["C:\\Steam\\steamapps\\common\\Steamworks Shared\\_CommonRedist\\vcredist\\2015\\Microsoft Visual C++ 2015 x86.cmd"],
-                "a .cmd wrapper is a program (\(wrapper.map(\.executable)))")
-        require(DockInstallScripts.Results.succeeded(1638) && !DockInstallScripts.Results.succeeded(1603), "1638, a newer version installed, counts as done; 1603 does not")
-        // Steam's shared Visual C++ 14 runs (2015 and later) count as supplied by the app; older runtimes,
-        // DirectX and a game folder's own Visual C++ do not.
-        let shared = "C:\\Steam\\steamapps\\common\\Steamworks Shared"
-        func vc(_ year: String, _ name: String, in dir: String = shared) -> SteamInstallProcess {
-            SteamInstallProcess(run: SteamInstallRun(name: name, hive: .machine, key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\" + year, value: 1),
-                                executable: dir + "\\_CommonRedist\\x\\setup.exe", arguments: "")
+
+        // ---- the scripts' "Registry" values
+        let vendor = SteamInstallScripts.values(script: Data(script.utf8), installDir: dir)
+        require(vendor == [SteamInstallValue(hive: .machine, key: "SOFTWARE\\Fixture Vendor", name: "Install Dir",
+                                             data: .string(dir), followsInstall: true)],
+                "a Registry string with %INSTALLDIR% becomes the install folder and follows it (\(vendor))")
+        let localized = """
+        "InstallScript"
+        {
+            "Registry"
+            {
+                "HKEY_LOCAL_MACHINE\\\\Software\\\\Fixture Studio\\\\Game"
+                {
+                    "string"
+                    {
+                        "english" { "Language" "English" "Installed Path" "%INSTALLDIR%\\\\" }
+                        "german" { "Language" "Deutsch" "Installed Path" "%INSTALLDIR%\\\\" }
+                    }
+                    "dword" { "Version" "7" "Flags" "0x10" "Bad" "seven" }
+                }
+                "HKEY_CURRENT_USER\\\\Software\\\\Fixture Studio" { "string" { "Player" "fixture" } }
+                "HKEY_CLASSES_ROOT\\\\fixture" { "string" { "" "ignored" } }
+            }
         }
-        let programs = [vc("vcredist\\2013", "x86 2013"), vc("vcredist\\2015", "x86 2015"),
-            vc("vcredist\\2015", "x86 2015"), vc("vcredist\\2022", "x64 2022"), vc("DirectX\\Jun2010", "dxsetup"),
-            vc("vcredist\\2019", "game 2019", in: "C:\\Steam\\steamapps\\common\\Fixture Game"),
-            vc("DirectX\\Jun2010", "game dx", in: "C:\\Steam\\steamapps\\common\\Fixture Game"),
-            vc(".NET\\3.5 Client Profile", "3.5 client profile sp1")]
-        let supplied = AkvavitInstallScripts.suppliedRuns(programs, available: [.visualCpp14, .directX, .dotNet])
-        require(supplied.map(\.name) == ["x86 2015", "x64 2022", "dxsetup", "3.5 client profile sp1"], "Visual C++ 14, DirectX and .NET from Steamworks Shared count as supplied, once (\(supplied.map(\.name)))")
-        require(AkvavitInstallScripts.suppliedRuns(programs, available: [.visualCpp14, .directX]).count == 3, ".NET only with Wine Mono")
-        require(AkvavitInstallScripts.suppliedRuns(programs, available: [.directX]).map(\.name) == ["dxsetup"], "only what the build supplies")
-        require(AkvavitInstallScripts.suppliedRuns(programs, available: []).isEmpty, "nothing supplied, nothing recorded")
+        """
+        let german = SteamInstallScripts.values(script: Data(localized.utf8), installDir: dir, language: "german")
+        let gameKey = "Software\\Fixture Studio\\Game"
+        require(german.contains(SteamInstallValue(hive: .machine, key: gameKey, name: "Language", data: .string("Deutsch"), followsInstall: false))
+                && german.contains(SteamInstallValue(hive: .machine, key: gameKey, name: "Installed Path", data: .string(dir + "\\"), followsInstall: true))
+                && !german.contains { $0.data == .string("English") },
+                "per-language sections: the install's language is taken, the others left out")
+        let fallback = SteamInstallScripts.values(script: Data(localized.utf8), installDir: dir, language: "korean")
+        require(fallback.contains { $0.name == "Language" && $0.data == .string("English") }, "a language the script lacks falls back to english")
+        require(german.contains(SteamInstallValue(hive: .machine, key: gameKey, name: "Version", data: .dword(7), followsInstall: false))
+                && german.contains(SteamInstallValue(hive: .machine, key: gameKey, name: "Flags", data: .dword(16), followsInstall: false))
+                && !german.contains { $0.name == "Bad" },
+                "dwords decimal or 0x hex; a non-number is left out")
+        require(german.contains { $0.hive == .user && $0.key == "Software\\Fixture Studio" && $0.name == "Player" }
+                && !german.contains { $0.key.lowercased().contains("fixture") && $0.data == .string("ignored") },
+                "HKCU values kept; other hives ignored")
+        require(DockInstallScripts.processes(script: Data(localized.utf8), installDir: dir, appID: 7000).isEmpty,
+                "a Registry section adds no programs")
+        let reg = SteamInstallRegistry.write(german.filter { $0.hive == .machine }, in: "WINE REGISTRY Version 2\n", now: 1).text
+        require(reg.contains("[Software\\\\Fixture Studio\\\\Game] 1") && reg.contains("[Software\\\\Wow6432Node\\\\Fixture Studio\\\\Game] 1")
+                && reg.contains("\"Installed Path\"=\"" + dir.replacingOccurrences(of: "\\", with: "\\\\") + "\\\\\""),
+                "written in both registry views, in Wine's escaping")
 
         // ---- recorded values
         let record = """
@@ -323,6 +393,69 @@ func pe(_ url: URL, machine: UInt16) throws {
         require(DockInstallers.runnable(tool, drive: drive, has32Bit: false, hasMsiexec: false) == nil, "an x64 installer runs")
         require(DockInstallers.runnable(package, drive: drive, has32Bit: true, hasMsiexec: false) == "Windows Installer package" &&
                 DockInstallers.runnable(package, drive: drive, has32Bit: false, hasMsiexec: true) == nil, "a package needs msiexec.exe")
+        // .NET Framework setups: Wine's own .NET answers for them (Arkham City's DotNetFx35.exe never finished).
+        func setup(_ exe: String, key: String = "Software\\Valve\\Steam\\Apps\\200260") -> SteamInstallProcess {
+            SteamInstallProcess(run: SteamInstallRun(name: "dotnet", hive: .machine, key: key, value: 1), executable: exe, arguments: "/q")
+        }
+        let fx35 = setup("C:\\Games\\Setup\\DotNetFx35.exe")
+        require(DockInstallers.runnable(fx35, drive: drive, has32Bit: true, hasMsiexec: true, skipDotNet: true) == "Wine's own .NET is used" &&
+                DockInstallers.runnable(fx35, drive: drive, has32Bit: true, hasMsiexec: true) == nil, "a .NET Framework setup is left out only with skipDotNet")
+        require(DockInstallers.isDotNetFramework(setup("C:\\x\\NDP472-KB4054530-x86-x64-AllOS-ENU.exe")) &&
+                DockInstallers.isDotNetFramework(setup("C:\\x\\setup.exe", key: "SOFTWARE\\Microsoft\\NET Framework Setup\\NDP\\v4\\Full")) &&
+                DockInstallers.isDotNetFramework(setup("C:\\x\\setup.exe", key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\DotNet\\3.5")),
+                "  found by file name or by its setup key")
+        // The DirectX redistributable: Wine's own d3dx/XAudio/XInput answer (DXSETUP ended with -9 on device).
+        let dx = setup("C:\\Games\\_CommonRedist\\DirectX\\Jun2010\\DXSETUP.exe")
+        require(DockInstallers.runnable(dx, drive: drive, has32Bit: true, hasMsiexec: true, skipDirectX: true) == "Wine's own DirectX is used" &&
+                DockInstallers.runnable(dx, drive: drive, has32Bit: true, hasMsiexec: true) == nil, "the DirectX redistributable is left out only with skipDirectX")
+        require(DockInstallers.isDirectXRedist(setup("C:\\x\\setup.exe", key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\DirectX\\Jun2010")) &&
+                !DockInstallers.isDirectXRedist(setup("C:\\x\\setup.exe")),
+                "  found by file name or by Steam's DirectX key, not by any setup.exe")
+        // Left out because Wine provides it: the screens say nothing about it (the log still lists it).
+        let quiet = [DockInstallPlanItem(process: dx, status: .unsupported, reason: "Wine's own DirectX is used"),
+                     DockInstallPlanItem(process: fx35, status: .unsupported, reason: "Wine's own .NET is used")]
+        require(DockInstallScripts.note(quiet) == nil, "  a skipped DirectX or .NET setup is not on the screens")
+        require(DockInstallScripts.note(quiet + [DockInstallPlanItem(process: setup("C:\\x\\vcredist_x64.exe"), status: .pending)])
+                .map { $0.contains("Runs first") && !$0.contains("Wine's own") } == true, "  the others still are")
+        require(!DockInstallers.isDotNetFramework(setup("C:\\x\\windowsdesktop-runtime-8.0.11-win-x64.exe")) &&
+                !DockInstallers.isDotNetFramework(setup("C:\\x\\DXSETUP.exe", key: "Software\\Valve\\Steam\\Apps\\CommonRedist\\DirectX\\Jun2010")) &&
+                !DockInstallers.isDotNetFramework(tool), "  newer .NET, DirectX and other programs still run")
+        // A shared launcher's installer (Ubisoft Connect's, in every Ubisoft game's script): provided
+        // once the launcher is a file in the prefix, any case of its names; a folder does not count.
+        let ubi = SteamInstallProcess(run: SteamInstallRun(name: "uplaylauncher", hive: .machine, key: "Software\\Valve\\Steam\\Apps\\298110", value: 1),
+                                      executable: "C:\\Games\\FC4\\Support\\Ubisoft\\UbisoftConnectInstaller.exe", arguments: "/S")
+        let launcher = drive.appendingPathComponent("Program Files (x86)/Ubisoft/Ubisoft Game Launcher")
+        require(!DockInstallers.installsPresentLauncher(ubi, drive: drive), "a shared launcher's installer runs while the launcher is absent")
+        try? FileManager.default.createDirectory(at: launcher.appendingPathComponent("upc.exe"), withIntermediateDirectories: true)
+        require(!DockInstallers.installsPresentLauncher(ubi, drive: drive), "  a folder named upc.exe does not count")
+        try? FileManager.default.removeItem(at: launcher.appendingPathComponent("upc.exe"))
+        _ = FileManager.default.createFile(atPath: launcher.appendingPathComponent("UPC.EXE").path, contents: Data())
+        require(DockInstallers.installsPresentLauncher(ubi, drive: drive) && !DockInstallers.installsPresentLauncher(tool, drive: drive),
+                "  provided once the launcher is in the prefix (any case), and only for a listed installer")
+        let shared = DockInstallScripts.plan([ubi, tool], done: { _ in false }, exists: { _ in true },
+                                             provided: { DockInstallers.installsPresentLauncher($0, drive: drive) })
+        require(shared.map(\.status) == [.provided, .pending] &&
+                DockInstallScripts.note(shared)?.contains("Provided by the installed launcher, not run: uplaylauncher") == true,
+                "  planned as provided (not run), named in the note; the other program still runs")
+        require(DockInstallers.launcherLines([tool, ubi]) == ["MADEIRA_APC_BUSY_QUEUE": "1"] && DockInstallers.launcherLines([tool]).isEmpty &&
+                DockInstallers.sharedLauncherSessionNames == ["MADEIRA_APC_BUSY_QUEUE"],
+                "  a game that runs the launcher gets its session line, another game none")
+        let ubiValues = DockInstallers.launcherValues([tool, ubi], drive: drive)
+        require(ubiValues.map(\.name) == ["InstallDir"] && ubiValues.first?.key == "Software\\Ubisoft\\Launcher" &&
+                DockInstallers.launcherValues([tool], drive: drive).isEmpty,
+                "  a game whose script runs the launcher's installer, the launcher present, gets the value its loader finds the launcher by")
+        // A prefix whose launcher key holds only the installer's language.
+        let device = "WINE REGISTRY Version 2\n\n[Software\\\\Wow6432Node\\\\Ubisoft\\\\Launcher] 1794273595\n#time=1dd70b1982a76ac\n\"Installer Language\"=\"1033\"\n\n[Software\\\\Wow6432Node\\\\Ubisoft\\\\Launcher\\\\Installs\\\\856] 1794273934\n\"installdir\"=\"C:\\\\Games\\\\FC4\"\n"
+        let installDir = "\"InstallDir\"=\"C:\\\\Program Files (x86)\\\\Ubisoft\\\\Ubisoft Game Launcher\\\\\""
+        let fixed = SteamInstallRegistry.write(ubiValues, in: device, now: 1)
+        require(fixed.changed == 2 && fixed.text.components(separatedBy: installDir).count == 3 &&
+                fixed.text.contains("\"Installer Language\"=\"1033\"\n" + installDir) && fixed.text.contains("[Software\\\\Ubisoft\\\\Launcher] 1\n" + installDir) &&
+                fixed.text.contains("\"installdir\"=\"C:\\\\Games\\\\FC4\""),
+                "  InstallDir goes beside the installer's value in the 32-bit view and into a new key in the plain view")
+        let kept = SteamInstallRegistry.write(ubiValues, in: device.replacingOccurrences(of: "\"Installer Language\"=\"1033\"", with: "\"InstallDir\"=\"D:\\\\UC\\\\\""), now: 1)
+        require(kept.changed == 1 && kept.text.contains("\"InstallDir\"=\"D:\\\\UC\\\\\"") && kept.text.components(separatedBy: installDir).count == 2,
+                "  an InstallDir the prefix has stays; only the view without one gets it")
+        try? FileManager.default.removeItem(at: drive.appendingPathComponent("Program Files (x86)/Ubisoft"))
         let (found, scripts) = DockInstallers.found(game, drive: drive, defaultKey: true)
         require(scripts == 2 && found.map(\.run.name) == ["runtime a", "tool", "package", "gone", "shared runtime"], "game and shared scripts (\(found.map(\.run.name)))")
         require(found[4].executable == "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Steamworks Shared\\_CommonRedist\\Shared\\2015\\setup.exe",
@@ -348,9 +481,13 @@ func pe(_ url: URL, machine: UInt16) throws {
                 firstNote.contains("Installer file missing: gone") && firstNote.contains("Already done: shared runtime") && firstNote.contains("standard synchronization"),
                 "the sheet's note (\(firstNote))")
         require(logged("dotnet-fusion=no-source") && logged("program=runtime a file=setup32.exe status=unsupported reason=32-bit-installer"), "fusion and per-program log lines")
+        let seeded = (try? String(contentsOf: prefix.appendingPathComponent("system.reg"), encoding: .utf8)) ?? ""
+        require(seeded.contains("[Software\\\\Wow6432Node\\\\Fixture Vendor]") && seeded.contains("\"Install Dir\"=\"C:\\\\")
+                && logged("app=7000 registry values=1 written=2"),
+                "the start writes the script's Registry value in both views before the session, and logs it")
         require(MadeiraDockLaunch.arguments(DockInstallers.script) ==
-                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\madeira-dock-installers.cmd & C:\\windows\\system32\\dockhost.exe",
-                "installers first, then the host, in one session, no quoted tokens")
+                "/desktop=madeira,1280x720 C:\\windows\\system32\\cmd.exe /c call C:\\madeira-dock-installers.cmd & C:\\windows\\system32\\dockhost.exe <nul >nul 2>nul",
+                "installers first, then the host (NUL standard handles, installs-host-handles), in one session, no quoted tokens")
         require(DockInstallers.poll(drive: drive) == "Starting this game's one-time installs…", "progress before the batch starts")
         try write(drive.appendingPathComponent("madeira-dock-installers.result"), "begin 1 \r\nservices started\r\nstart 1 tool \r\n")
         require(DockInstallers.poll(drive: drive) == "Running one-time install 1 of 1: tool…" && logged("services=started") && logged("start 1/1 program=tool"), "progress while running")
@@ -424,9 +561,22 @@ func pe(_ url: URL, machine: UInt16) throws {
         require(!DockInstallers.serverSync && ((try? String(contentsOf: drive.appendingPathComponent("madeira-dock-installers.cmd"), encoding: .utf8)) ?? "").contains("--start-services")
                 && !(DockInstallers.note ?? "").contains("standard synchronization"),
                 "no inproc-sync (fastsync, the default engine): the service step runs, no madsync note")
-        require((DockInstallers.note ?? "").contains("This start runs only them; afterwards restart Madeira and start the game again.")
+        require(!DockInstallers.installsOnly && !(DockInstallers.note ?? "").contains("This start runs only them")
+                && logged("the installs run first and the game starts after them in the same session"),
+                "MADEIRA_DOCK_INSTALL_SEPARATE unset, no layout line in the game's own lines: installs, then the game, in one session")
+        setenv("MADEIRA_DOCK_INSTALL_SEPARATE", "1", 1)
+        DockInstallers.setRunsNext(7000, true, prefix: prefix)
+        DockInstallers.prepare(game, drive: drive, prefix: prefix, has32Bit: true, hasMsiexec: false, fusionSource: nil)
+        require(DockInstallers.installsOnly && (DockInstallers.note ?? "").contains("This start runs only them; afterwards restart Madeira and start the game again.")
                 && logged("this session runs only the one-time installs"),
-                "MADEIRA_DOCK_INSTALL_SEPARATE (on by default): a start that runs installers runs only them")
+                "MADEIRA_DOCK_INSTALL_SEPARATE=1: a start that runs installers runs only them")
+        unsetenv("MADEIRA_DOCK_INSTALL_SEPARATE")
+        require(DockInstallers.separateSession(game: { $0 == "env.MADEIRA_RDR2_VA_HOLD" ? "1" : nil }, global: { _ in nil }) &&
+                DockInstallers.separateSession(game: { $0 == "env.MADEIRA_SC_PA_POOLS" ? "2" : nil }, global: { _ in nil }) &&
+                !DockInstallers.separateSession(game: { _ in nil }, global: { _ in nil }) &&
+                !DockInstallers.separateSession(game: { $0 == "env.MADEIRA_RDR2_VA_HOLD" ? "1" : $0 == "env.MADEIRA_DOCK_INSTALL_SEPARATE" ? "0" : nil }, global: { _ in nil }) &&
+                DockInstallers.separateSession(game: { _ in nil }, global: { $0 == "env.MADEIRA_DOCK_INSTALL_SEPARATE" ? "1" : nil }),
+                "a layout line in the game's own lines runs installs alone; the setting wins either way")
         unsetenv("MADEIRA_DOCK_INSTALL_SERVER_SYNC")
         setenv("MADEIRA_DOCK_INSTALL_SCM", "0", 1)
         DockInstallers.setRunsNext(7000, true, prefix: prefix)
@@ -545,6 +695,25 @@ func pe(_ url: URL, machine: UInt16) throws {
                                             resultFile: "@DIR@\\result.txt", services: .start("@DOCK@"))
         try Data(real.utf8).write(to: URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "/dev/null"))
 
+        // subnautica2-game-pass: Engine.ini goes to WinGDK too, only when the Xbox app's build is installed.
+        do {
+            let fm = FileManager.default
+            let prefix = fm.temporaryDirectory.appendingPathComponent("ue-ini-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: prefix) }
+            let saved = prefix.appendingPathComponent("drive_c/users/mobile/AppData/Local/Subnautica2/Saved/Config")
+            try fm.createDirectory(at: prefix.appendingPathComponent("drive_c/users/mobile/AppData"), withIntermediateDirectories: true)
+            func ini(_ platform: String) -> String? { try? String(contentsOf: saved.appendingPathComponent(platform + "/Engine.ini"), encoding: .utf8) }
+            let line = "env.MADEIRA_UE_INI_SEED = Subnautica2: r.A=1,r.B=2"
+            UnrealIniSeed.write(prefix: prefix, gameConfig: line, label: "t")
+            require(ini("Windows")?.contains("r.A=1") == true && ini("WinGDK") == nil, "ini seed: a Steam copy gets Windows only")
+            try fm.createDirectory(at: prefix.appendingPathComponent("drive_c/XboxGames/Subnautica 2 (Game Preview)/Subnautica2/Binaries/WinGDK"), withIntermediateDirectories: true)
+            UnrealIniSeed.write(prefix: prefix, gameConfig: line, label: "t")
+            require(ini("WinGDK")?.contains("[SystemSettings]") == true && ini("WinGDK")?.contains("r.B=2") == true, "ini seed: the Xbox app's copy gets WinGDK")
+            try fm.removeItem(at: saved)
+            UnrealIniSeed.write(prefix: prefix, gameConfig: "env.MADEIRA_UE_INI_SEED = 0", label: "t")
+            require(ini("Windows") == nil && ini("WinGDK") == nil, "ini seed: 0 writes nothing")
+        } catch { require(false, "ini seed fixture: \(error)") }
+
         if failures > 0 { print("FAILURES: \(failures)"); exit(1) }
         print("PASS: all Dock installer Swift checks")
     }
@@ -559,6 +728,11 @@ with tempfile.TemporaryDirectory(prefix='madeira-dock-installers-') as tmp:
     tmp = Path(tmp)
     (tmp / 'stubs.swift').write_text(stubs + launch_src, encoding='utf-8')
     (tmp / 'checks.swift').write_text(checks, encoding='utf-8')
+    # subnautica2-engine-ini: UnrealIniSeed (DockInstallers.swift) reads and writes Engine.ini with
+    # GameConfigFolders / IniDocument / IniFileText, the Foundation-only model part of GameIniFiles.swift
+    ini_src = (app / 'GameIniFiles.swift').read_text(encoding='utf-8')
+    ini_model = ini_src[:ini_src.index('// MARK: Views')].replace('import SwiftUI\n', '').replace('import UniformTypeIdentifiers\n', '')
+    (tmp / 'GameIniFiles.swift').write_text(ini_model, encoding='utf-8')
     exe = tmp / 'check'
     batch_text = ''
     if not Path(SWIFTC).exists() and not shutil.which(SWIFTC):
@@ -572,8 +746,7 @@ with tempfile.TemporaryDirectory(prefix='madeira-dock-installers-') as tmp:
     else:
         build = subprocess.run([SWIFTC, '-parse-as-library', '-swift-version', '5', '-sanitize=address', '-o', str(exe),
                                 str(tmp / 'stubs.swift'), str(tmp / 'checks.swift'), str(app / 'DockInstallers.swift'),
-                                str(app / 'DockReset.swift'), str(root / 'akvavit/App/AkvavitInstallScripts.swift'),
-                                str(root / 'akvavit/App/AkvavitVCRuntime.swift')])
+                                str(app / 'DockReset.swift'), str(app / 'DockGameSession.swift'), str(tmp / 'GameIniFiles.swift')])
         require(build.returncode == 0, 'production installer Swift compiles on the host')
     if build is not None and build.returncode == 0:
         run = subprocess.run([str(exe), str(tmp / 'fixture.cmd')], env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'))

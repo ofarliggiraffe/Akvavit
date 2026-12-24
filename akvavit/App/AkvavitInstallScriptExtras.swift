@@ -1,26 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The rest of a game's Steam install script (installscript.vdf), beside the
-// "Run Process" entries Madeira Dock runs (DockInstallers.swift):
+// The "Copy Folders" part of a game's Steam install script (installscript.vdf):
+// folders Steam copies before a game's first start, e.g. Skyrim's default
+// settings into Documents\My Games\Skyrim. Madeira does the script's other two
+// parts, "Run Process" and "Registry" (DockInstallers.swift).
 //
-//   "Registry"      keys and values Steam writes before a game's first start,
-//                   e.g. Skyrim's HKLM\SOFTWARE\Bethesda Softworks\Skyrim
-//                   "Installed Path", without which its launcher offers
-//                   INSTALL instead of PLAY;
-//   "Copy Folders"  folders Steam copies, e.g. Skyrim's default settings into
-//                   Documents\My Games\Skyrim.
-//
-// On a PC, Steam's Windows service does both. Dock has no such service, so
-// they are done here before each Dock start, while no session runs (the
-// registry files are on disk then). Both are idempotent: values are written
-// when they differ, files are copied only when missing.
+// On a PC, Steam's Windows service does this. Dock has no such service, so it
+// is done here before each Dock start, while no session runs. Only missing
+// files are copied.
 //
 // Hook in Madeira's DockInstallers.swift, marked "Akvavit:": DockInstallers.prepare.
 
 import Foundation
 
 enum AkvavitInstallScriptExtras {
-    /// A text VDF tree with its keys' case kept (registry names are shown as written).
+    /// A text VDF tree with its keys' case kept.
     indirect enum Node {
         case text(String)
         case list([(key: String, value: Node)])
@@ -30,15 +24,6 @@ enum AkvavitInstallScriptExtras {
         func first(_ key: String) -> Node? {
             entries.first { $0.key.caseInsensitiveCompare(key) == .orderedSame }?.value
         }
-    }
-
-    /// One registry value a script sets.
-    struct Value: Equatable {
-        var machine: Bool
-        var key: String       // under the hive, e.g. SOFTWARE\Bethesda Softworks\Skyrim
-        var name: String
-        var data: Data        // the line's right side, e.g. "C:\\Games\\" or dword:00000001
-        enum Data: Equatable { case string(String), dword(UInt32) }
     }
 
     @MainActor static func apply(_ game: DockGame, drive: URL, prefix: URL) {
@@ -53,15 +38,6 @@ enum AkvavitInstallScriptExtras {
             guard let data = try? Data(contentsOf: script), data.count <= 1 << 20,
                   let root = try? parse(data).first("InstallScript") else { continue }
             let name = script.lastPathComponent
-            let values = registryValues(root, variables: variables)
-            if !values.isEmpty {
-                do {
-                    let changed = try write(values, prefix: prefix)
-                    LogStore.shared.log("[akvavit-script] app=\(game.id) \(name): registry values=\(values.count) written=\(changed)")
-                } catch {
-                    LogStore.shared.log("[akvavit-script] app=\(game.id) registry not written: \(error.localizedDescription)", level: .error)
-                }
-            }
             for (source, target) in copyFolders(root, variables: variables) {
                 guard let from = unixPath(source, drive: drive), let to = unixPath(target, drive: drive) else {
                     LogStore.shared.log("[akvavit-script] app=\(game.id) copy skipped: \(source) -> \(target)")
@@ -75,7 +51,7 @@ enum AkvavitInstallScriptExtras {
 
     // MARK: Reading
 
-    /// The game folder's .vdf files (and one level below) with a Registry or
+    /// The game folder's .vdf files (and one level below) with a
     /// Copy Folders section.
     static func scripts(folder: URL, depth: Int = 1) -> [URL] {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
@@ -89,8 +65,7 @@ enum AkvavitInstallScriptExtras {
             } else if item.pathExtension.lowercased() == "vdf", (values.fileSize ?? .max) <= 1 << 20,
                       let data = try? Data(contentsOf: item) {
                 let text = String(decoding: data, as: UTF8.self)
-                if text.range(of: "\"registry\"", options: .caseInsensitive) != nil
-                    || text.range(of: "\"copy folders\"", options: .caseInsensitive) != nil {
+                if text.range(of: "\"copy folders\"", options: .caseInsensitive) != nil {
                     found.append(item)
                 }
             }
@@ -165,38 +140,6 @@ enum AkvavitInstallScriptExtras {
         return try list(depth: 0)
     }
 
-    /// The Registry section's values. A type section holds names and values,
-    /// or language sections of them (English is taken).
-    static func registryValues(_ root: Node, variables: [String: String]) -> [Value] {
-        var values: [Value] = []
-        for (path, types) in root.first("Registry")?.entries ?? [] {
-            guard let (hive, key) = SteamInstallScripts.hive(path), !key.isEmpty else { continue }
-            for (type, entries) in types.entries {
-                let kind = type.lowercased()
-                guard kind == "string" || kind == "dword" else { continue }
-                var pairs: [(String, String)] = []
-                for (name, node) in entries.entries {
-                    if let text = node.text {
-                        pairs.append((name, text))
-                    } else if name.caseInsensitiveCompare("english") == .orderedSame {
-                        pairs += node.entries.compactMap { entry in entry.value.text.map { (entry.key, $0) } }
-                    }
-                }
-                for (name, raw) in pairs {
-                    guard let text = substitute(raw, variables) else { continue }
-                    let data: Value.Data
-                    if kind == "string" {
-                        data = .string(text)
-                    } else if let number = UInt32(text) ?? (text.lowercased().hasPrefix("0x") ? UInt32(text.dropFirst(2), radix: 16) : nil) {
-                        data = .dword(number)
-                    } else { continue }
-                    values.append(Value(machine: hive == .machine, key: key, name: name, data: data))
-                }
-            }
-        }
-        return values
-    }
-
     /// The Copy Folders section's pairs ("SrcFolder 1" with "DstFolder 1").
     static func copyFolders(_ root: Node, variables: [String: String]) -> [(String, String)] {
         var pairs: [(String, String)] = []
@@ -219,81 +162,6 @@ enum AkvavitInstallScriptExtras {
             result = result.replacingOccurrences(of: name, with: value, options: .caseInsensitive)
         }
         return result.contains("%") && result.range(of: "%[A-Za-z_]+%", options: .regularExpression) != nil ? nil : result
-    }
-
-    // MARK: Writing
-
-    /// Sets the values in system.reg and user.reg, in both registry views
-    /// for HKLM\Software (as Madeira records runs). Returns how many changed.
-    static func write(_ values: [Value], prefix: URL) throws -> Int {
-        var total = 0
-        for (machine, file) in [(true, "system.reg"), (false, "user.reg")] {
-            let selected = values.filter { $0.machine == machine }
-            let registry = prefix.appendingPathComponent(file)
-            guard !selected.isEmpty, let contents = try? Data(contentsOf: registry), !contents.isEmpty else { continue }
-            let (text, changed) = set(selected, in: String(decoding: contents, as: UTF8.self),
-                                      now: Int(Date().timeIntervalSince1970))
-            guard changed > 0 else { continue }
-            try Data(text.utf8).write(to: registry, options: .atomic)
-            total += changed
-        }
-        return total
-    }
-
-    /// Wine's .reg text with each value set: "[Key\\Sub] <time>" headers, then
-    /// "\"name\"=..." lines.
-    static func set(_ values: [Value], in text: String, now: Int) -> (text: String, changed: Int) {
-        var lines = text.components(separatedBy: "\n")
-        var changed = 0
-        for value in values {
-            let nameField = "\"" + escape(value.name) + "\"="
-            let line = nameField + {
-                switch value.data {
-                case .string(let string): "\"" + escape(string) + "\""
-                case .dword(let number): String(format: "dword:%08x", number)
-                }
-            }()
-            var keys = [value.key]
-            let lower = value.key.lowercased()
-            if value.machine, lower.hasPrefix("software\\"), !lower.hasPrefix("software\\wow6432node\\") {
-                keys.append("Software\\Wow6432Node\\" + value.key.dropFirst("software\\".count))
-            }
-            for key in keys {
-                let header = "[" + escape(key) + "]"
-                if let start = lines.firstIndex(where: { $0.lowercased().hasPrefix(header.lowercased()) }) {
-                    var end = start + 1
-                    while end < lines.count, !lines[end].hasPrefix("[") { end += 1 }
-                    if let index = (start + 1..<end).first(where: { lines[$0].lowercased().hasPrefix(nameField.lowercased()) }) {
-                        guard lines[index] != line else { continue }
-                        lines[index] = line
-                    } else {
-                        var at = end
-                        while at > start + 1, lines[at - 1].trimmingCharacters(in: .whitespaces).isEmpty { at -= 1 }
-                        lines.insert(line, at: at)
-                    }
-                } else {
-                    while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
-                    lines += ["", header + " \(now)", line, ""]
-                }
-                changed += 1
-            }
-        }
-        return (lines.joined(separator: "\n"), changed)
-    }
-
-    /// Wine's escaping in .reg files: \\ and \", other characters beyond
-    /// ASCII as \xNNNN.
-    static func escape(_ text: String) -> String {
-        var result = ""
-        for unit in text.utf16 {
-            switch unit {
-            case 0x5c: result += "\\\\"
-            case 0x22: result += "\\\""
-            case 0x20..<0x7f: result.append(Character(Unicode.Scalar(unit)!))
-            default: result += String(format: "\\x%04x", unit)
-            }
-        }
-        return result
     }
 
     // MARK: Folders

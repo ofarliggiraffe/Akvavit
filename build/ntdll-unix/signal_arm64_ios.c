@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
  * ARM64 signal handling routines
  *
@@ -34,13 +36,39 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <unistd.h>
 #ifdef WINE_IOS
 #include <dlfcn.h>
+#include <string.h>
+
+/* Playport-derived fixes (pack pp-unix-fixes, credit: the Playport authors, GPL-3.0-or-later).
+ * env.MADEIRA_PP_OFF = all, or a comma list of fix names, turns them off. */
+static int pp_fix_on_slow( const char *name )
+{
+    const char *e = getenv( "MADEIRA_PP_OFF" ), *p;
+    size_t n = strlen( name );
+
+    if (!e || !*e) return 1;
+    if (!strcmp( e, "all" )) return 0;
+    for (p = e; *p; )
+    {
+        const char *q = strchr( p, ',' );
+        size_t l = q ? (size_t)(q - p) : strlen( p );
+
+        if (l == n && !strncmp( p, name, n )) return 0;
+        if (!q) break;
+        p = q + 1;
+    }
+    return 1;
+}
+#define PP_FIX_ON(name) ({ static int v_ = -1; if (v_ < 0) v_ = pp_fix_on_slow( name ); v_; })
+
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <sys/sysctl.h>
 
 /* iOS-Madeira ml674: XZR/WZR AS A STORE SOURCE MUST READ ZERO.
  *
@@ -72,6 +100,8 @@
 
 #include <mach/mach_vm.h>
 #include <mach/thread_act.h>
+#include <sys/time.h>   /* kuser-trace-1 */
+#include <time.h>
 #include <pthread/pthread.h>
 #include <pthread/qos.h>
 #include <fcntl.h>
@@ -113,6 +143,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
  * ntdll image (cross-arch children run a private ARM64EC ntdll). Falls back
  * to the session p* globals when the process has no private image. */
 #include "ios_mixed.h"
+#include "ios_store_decode.h"   /* rev=gen-store-1 */
 #ifdef WINE_IOS
 #include "ios_sc_runstate_diag.h"
 #endif
@@ -122,6 +153,26 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 
 #define NTDLL_DWARF_H_NO_UNWINDER
 #include "dwarf.h"
+
+/* Madeira (ml1122): teb_data.cpu_data[] slot where virtual_ios.c init_teb() stores the
+ * address of the thread's own thread data block (Wine 11.22 keeps no TEB -> data link). */
+#define IOS_TEB_THREAD_DATA_SLOT 15
+
+/* Madeira (ml1122): Wine 11.22 replaced is_ec_code() (unix_private.h) with
+ * is_emulated_code() (virtual_ios.c). This file keeps Madeira's 11.4 resume and
+ * exception paths, which are written against is_ec_code(), so the 11.4 iOS body
+ * lives here: "is this address ARM64EC code of THIS thread's process". The thread's
+ * PEB comes from the unix thread data, good even when x18 is clobbered in a signal. */
+static inline BOOL is_ec_code( ULONG_PTR ptr )
+{
+    struct thread_data *ec_data = get_thread_data();
+    PEB *cur_peb = (ec_data && ec_data->teb) ? (PEB *)ec_data->teb->Peb : peb;
+    const UINT64 *map = cur_peb ? (const UINT64 *)cur_peb->EcCodeBitMap : NULL;
+    ULONG_PTR page = ptr / page_size;
+
+    if (!map) return FALSE;
+    return (map[page / 64] >> (page & 63)) & 1;
+}
 
 /* ml649: runtime diagnostic switch, defined in virtual_ios.c. Default OFF.
  * Gate the WORK, not the print — several probes do expensive reads first. */
@@ -134,6 +185,8 @@ extern volatile int madeira_diag_enabled;
  * this file that decides handling asks these as well; both are 0 without it. */
 extern int ios_jit_low_contains( uintptr_t a );
 extern int ios_jit_low_rw_contains( uintptr_t a );
+/* pool-pair-below: in the pool's RX span and not in a hole (virtual_ios.c); the exe window can sit in the hole */
+extern int ios_jit_rx_in_pool( uintptr_t a );
 extern uintptr_t ios_jit_low_rx_global;
 extern size_t ios_jit_low_size_global;
 
@@ -152,6 +205,202 @@ static int ios_sig_storm_gate( unsigned long *n )
     if (c <= 100000) return (c % 1000) == 0;
     return (c % 100000) == 0;
 }
+
+#ifdef WINE_IOS
+/* [redeliv]/[segv-loop] rate, env.MADEIRA_FAULT_GUARD_RATE = 1, off by default. The two fault-storm guards (ml461's 2000
+ * identical redeliveries in the Mach path, SEGV LOOP FATAL's 5 repeats in the BSD path) count a RUN of identical faults and
+ * end the process (or fake a return value) at a count, whatever the run's speed. A managed runtime that throws its
+ * NullReferenceException through a null-check trap (`cmp dword [rax],0` is meant to fault) reaches the same count slowly
+ * while it keeps drawing frames (tens to hundreds of faults a second at full frame rate), and was ended while alive.
+ * With the switch a run only counts as a storm when it is dense, and in the Mach path also while the presenter makes no
+ * progress; a real storm (tens of thousands of faults a second, the guard's own history) ends exactly as before. Unset, none of
+ * this code runs. The frame counter is looked up by name (madeira_get_present_count); a build without it judges by density
+ * alone. */
+#define IOS_FGR_DENSE_NS   500000000ull   /* Mach path: 2000 identical deliveries inside 0.5 s (4000/s) are dense */
+#define IOS_FGR_FRAMES     3              /* ... and a sparse run is alive only if this many frames were presented meanwhile */
+#define IOS_FGR_BSD_RUN_NS 5000000ull     /* BSD path: the 5 repeats must lie within 5 ms of the first */
+static int ios_fault_guard_rate = -1;
+static uint64_t (*ios_fgr_present_count)( void );   /* the presenter's count of every Present of the process, if exported */
+
+static int ios_fault_guard_rate_on( void )
+{
+    int v = __atomic_load_n( &ios_fault_guard_rate, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_FAULT_GUARD_RATE" );   /* env.MADEIRA_FAULT_GUARD_RATE = 1 */
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n( &ios_fault_guard_rate, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+static uint64_t ios_fgr_now_ns( void )
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* Looked up once, when the Mach exception thread starts (no fault is being handled then, so the loader lock
+ * cannot be held by a thread this one waits for); never from a signal handler. */
+static void ios_fgr_resolve( void )
+{
+    if (ios_fault_guard_rate_on())
+        ios_fgr_present_count = (uint64_t (*)( void ))dlsym( RTLD_DEFAULT, "madeira_get_present_count" );
+}
+
+/* The presenter's frame counter, or 0 with *known = 0 when this build exports none. */
+static uint64_t ios_fgr_presents( int *known )
+{
+    *known = ios_fgr_present_count != NULL;
+    return *known ? ios_fgr_present_count() : 0;
+}
+
+/* A run of identical Mach-path deliveries just began (n = 1): remember when, and how many frames had been presented. */
+static void ios_fgr_run_begin( uint64_t *t0, uint64_t *p0 )
+{
+    int known;
+
+    *t0 = ios_fgr_now_ns();
+    *p0 = ios_fgr_presents( &known );
+}
+
+/* The run reached the 2000 mark. Returns 1 when it is NOT a storm (and begins a new run), 0 when the guard must end the
+ * process as before. A storm is dense (2000 deliveries within IOS_FGR_DENSE_NS) or makes the presenter stand still; a sparse run
+ * during which frames kept coming is a game that is alive. */
+static int ios_fgr_run_alive( uint32_t *n, uint64_t *t0, uint64_t *p0, uint64_t pc, uint64_t addr )
+{
+    static volatile int said;
+    uint64_t now = ios_fgr_now_ns(), dt = now - *t0, frames = 0;
+    int known, dense = dt < IOS_FGR_DENSE_NS, alive;
+    uint64_t pres = ios_fgr_presents( &known );
+
+    if (known) frames = pres - *p0;
+    alive = !dense && (!known || frames >= IOS_FGR_FRAMES);
+    if (said < 6)
+    {
+        char fr[48];
+
+        said++;
+        if (known) snprintf( fr, sizeof(fr), "%llu frame(s) presented meanwhile", (unsigned long long)frames );
+        else snprintf( fr, sizeof(fr), "no frame counter in this build" );
+        dprintf( 2, "[redeliv] MADEIRA_FAULT_GUARD_RATE pc=0x%llx addr=0x%llx: %u identical deliveries in %llu ms (%llu/s), %s: %s\n",
+                 (unsigned long long)pc, (unsigned long long)addr, (unsigned)*n, (unsigned long long)(dt / 1000000ull),
+                 dt ? (unsigned long long)((uint64_t)*n * 1000000000ull / dt) : 0ull, fr,
+                 alive ? "not a storm, the process is alive and the run starts over" : "a real storm, ending the process as before" );
+    }
+    if (alive)
+    {
+        *n = 1;
+        *t0 = now;
+        *p0 = pres;
+    }
+    return alive;
+}
+
+/* The 256 mark of a run prints one line, the first few times only, with the switch (the run restarts at 2000). */
+static int ios_fgr_say_256( void )
+{
+    static volatile int said;
+
+    return __sync_add_and_fetch( &said, 1 ) <= 4;
+}
+
+/* BSD path: one slot per thread (hashed by pthread_self; a collision restarts the run, which only makes the guard slower to
+ * fire, never faster). */
+struct ios_fgr_bsd_slot { uintptr_t thread, pc; int n; uint64_t t0; uintptr_t addr; unsigned seq; };   /* addr, seq: ml-erE035 */
+static struct ios_fgr_bsd_slot ios_fgr_bsd[64];
+
+static struct ios_fgr_bsd_slot *ios_fgr_bsd_slot_get( void )
+{
+    uintptr_t t = (uintptr_t)pthread_self();
+    struct ios_fgr_bsd_slot *s = &ios_fgr_bsd[(int)(((uint64_t)t * 0x9E3779B97F4A7C15ull) >> 58)];
+
+    if (s->thread != t)
+    {
+        s->thread = t;
+        s->pc = 0;
+        s->n = 0;
+        s->t0 = 0;
+        s->addr = 0;
+        s->seq = 0;
+    }
+    return s;
+}
+
+/* madeira-bcd [segv-loop-thread]: env.MADEIRA_SEGV_LOOP_SAME_THREAD = 0 turns it off (default on). Without
+ * MADEIRA_FAULT_GUARD_RATE the BSD loop guard used statics shared by every thread, so five ordinary faults at one pc
+ * from DIFFERENT threads counted as a loop. Overwatch 2 hit that in every run (0.2.60-0.2.64): FEX's deliberate
+ * guest-signal fault (pc ...000598, addr 0, the NoExec path the game's loader relies on) on threads 0680/0694/06a8
+ * seconds apart -> "SEGV LOOP FATAL" -> x0 (guest rcx) = 0xDEAD0001 -> the game wrote to DEAD0211 and died.
+ * With this on, the default mode counts in the per-thread slots too (no time window: that stays
+ * MADEIRA_FAULT_GUARD_RATE's job), so a real storm on any one thread still ends after 5 repeats. */
+static int ios_segv_loop_same_thread = -1;
+
+static int ios_segv_loop_same_thread_on( void )
+{
+    int v = __atomic_load_n( &ios_segv_loop_same_thread, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_SEGV_LOOP_SAME_THREAD" );
+        v = (e && e[0] == '0') ? 0 : 1;
+        __atomic_store_n( &ios_segv_loop_same_thread, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+/* madeira ml-erE035 [segv-loop-addr]: env.MADEIRA_SEGV_LOOP_ADDR = 0 turns it off (default on). The BSD loop guard
+ * below counted a run by pc alone and never restarted it, so five faults at one pc that each made progress (another
+ * fault address every time, or an exception delivered to the guest in between, e.g. a runtime's caught null-check trap)
+ * read as a loop: the 5th skipped a real instruction and planted 0xDEAD0001 in x0 (guest rcx). With this on, a run
+ * is the same pc AND the same fault address with no guest delivery on this thread since the last fault, the rule the
+ * Mach path's [fault-stuck] breaker uses (ml876, ios_guest_deliv_seq). */
+static int ios_segv_loop_addr = -1;
+
+static int ios_segv_loop_addr_on( void )
+{
+    int v = __atomic_load_n( &ios_segv_loop_addr, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_SEGV_LOOP_ADDR" );
+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;   /* "0" = old pc-only run; unset or "1" = on */
+        __atomic_store_n( &ios_segv_loop_addr, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+/* [anon-cas]: env.MADEIRA_ANON_CAS_FLUSH = 1, off by default (see the anonymous-alias CAS branch of the Mach handler).
+ * ios_anon_cas_* are read by the [spin] report in server_ios.c: how many CAS faults on an anonymous alias there were (emulated here,
+ * or handed to FEX), the last address and when, so a spin that begins right after one can be tied to it. */
+static int ios_anon_cas_flush = -1;
+volatile unsigned long long ios_anon_cas_last_addr, ios_anon_cas_last_ms;
+volatile unsigned ios_anon_cas_emulated, ios_anon_cas_handed;
+
+static int ios_anon_cas_flush_on( void )
+{
+    int v = __atomic_load_n( &ios_anon_cas_flush, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_ANON_CAS_FLUSH" );   /* env.MADEIRA_ANON_CAS_FLUSH = 1 */
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n( &ios_anon_cas_flush, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+static void ios_anon_cas_note( unsigned long long addr, int handed )
+{
+    if (handed) __sync_add_and_fetch( &ios_anon_cas_handed, 1 );
+    else __sync_add_and_fetch( &ios_anon_cas_emulated, 1 );
+    ios_anon_cas_last_addr = addr;
+    ios_anon_cas_last_ms = ios_fgr_now_ns() / 1000000ull;
+}
+#endif
 
 /***********************************************************************
  * signal context platform-specific definitions
@@ -329,6 +578,15 @@ static int ios_exc_handler_started = 0;
  * once before the exception server thread starts; MADEIRA_MACH_ALIGN_FAULT=0
  * turns it off. */
 static int ios_mach_align_fault_enabled = 1;
+/* [lse-fex] Set once before the exception server thread starts; MADEIRA_LSE_FEX=0 turns it off.
+ * ios_force_write_av: set by the misaligned-LSE emulator on the server thread right before it
+ * hands the fault to FEX, so the delivery below reports a WRITE access violation at the target
+ * (which makes FEX invalidate the page it holds translations of and restore write) instead of
+ * the alignment fault it really was. Cleared as soon as the delivery reads it. */
+static int ios_lse_fex_on = 1;
+/* [lse-fex] experiment, OFF by default: MADEIRA_LSE_FEX_SAME=1 also hands FEX a same-value swap on a page it holds translations of. */
+static int ios_lse_fex_same_on = 0;
+static __thread int ios_force_write_av;
 static uintptr_t ios_exc_usd = 0;
 volatile int64_t ios_exc_x18_fixes = 0;
 volatile int64_t ios_exc_usd_fixes = 0;
@@ -376,7 +634,7 @@ volatile unsigned int ios_cur_fault_port = 0;
  *   - The durable fix is metadata owned by each live alias mapping (with
  *     generation/lifetime) wired into FEX's translation invalidation, not a
  *     second page-only registry. */
-#define IOS_WX_MAX 256
+#define IOS_WX_MAX 2048   /* wx-table-2048: was 256; RE5 fills 261+ pages from one copy loop */
 struct ios_wx_page { unsigned long long page; volatile int demoted, sticky; };
 struct ios_wx_page ios_wx_pages[IOS_WX_MAX];
 static volatile unsigned ios_wx_repromotes;
@@ -461,8 +719,22 @@ unsigned long long ios_get_real_usd(void)
  * boot one-shot VAs alone overflowed 64 slots, and the two-cube DXMT
  * fault storm's VA (child winemetal IAT → child EC ntdll map VA,
  * 315K faults) arrived late and was silently dropped — never tracked,
- * never healed. */
-#define IOS_STALE_VA_MAX 256
+ * never healed.
+ * 256 flat → 4096 hashed (2026-11-06): one Mach handler serves every
+ * pseudo-process, and a queued VA keeps its slot for good (so it is never
+ * healed twice). After Steam's dockhost had queued 155 VAs and filled the
+ * rest with cold ones, Slay the Spire 2's main thread called into its
+ * ucrtbase copy through dozens of stale PE VAs in turn. Each new VA evicted
+ * the coldest entry, which was always the previous newcomer at 1 hit, so
+ * none of them ever reached the threshold: 3.3 million exec faults in 35 s
+ * (one VA alone ~480K), nothing healed, the game crawled at ~1/20 speed
+ * and never showed a window. Now each VA hashes to its own short probe
+ * window in a 4096-slot table, so a newcomer only competes with the few
+ * VAs that share its window, and the cold entries it pushes out are old
+ * ones, not the VA that faulted a moment ago. */
+#define IOS_STALE_VA_MAX 4096                 /* table slots, power of two */
+#define IOS_STALE_VA_PROBE 16                 /* slots searched per VA */
+#define IOS_STALE_VA_QUEUE 256                /* heal requests in flight */
 /* Only heal a VA once it has exec-faulted this many times. Boot-time
  * one-shot redirects (thread entry points, DLL entry calls) fault a
  * handful of times and must NOT be healed — pool slots legitimately hold
@@ -471,48 +743,68 @@ unsigned long long ios_get_real_usd(void)
  * livelock). The pathological stale pointers fault thousands of times per
  * second; a threshold cleanly separates the two populations. */
 #define IOS_STALE_VA_HEAL_THRESHOLD 256
-static uint64_t ios_stale_va_seen[IOS_STALE_VA_MAX];
+static uint64_t ios_stale_va_seen[IOS_STALE_VA_MAX];   /* 0 = empty */
 static uint32_t ios_stale_va_hits[IOS_STALE_VA_MAX];
+static uint32_t ios_stale_va_clock[IOS_STALE_VA_MAX];  /* last fault, in enqueue calls */
+static uint32_t ios_stale_va_now = 0;
 static volatile int ios_stale_va_seen_count = 0;
-static uint64_t ios_stale_va_queue[IOS_STALE_VA_MAX];
+static uint64_t ios_stale_va_queue[IOS_STALE_VA_QUEUE];
 static volatile int ios_stale_va_head = 0;   /* written by scanner */
 static volatile int ios_stale_va_tail = 0;   /* written by exc handler */
 
+static inline unsigned ios_stale_va_slot( uint64_t va )
+{
+    return (unsigned)(((va >> 2) * 0x9E3779B97F4A7C15ull) >> 52) & (IOS_STALE_VA_MAX - 1);
+}
+
+/* Only the single mach-handler thread calls this, so the read-modify-writes
+ * are safe; the scanner thread reads only the queue. */
 static void ios_stale_va_enqueue( uint64_t va )
 {
-    int i, n = ios_stale_va_seen_count;
-    for (i = 0; i < n; i++)
+    unsigned start = ios_stale_va_slot( va ), i, victim = IOS_STALE_VA_MAX;
+    uint32_t now = ++ios_stale_va_now, victim_age = 0;
+    if (!va) return;
+    for (i = 0; i < IOS_STALE_VA_PROBE; i++)
     {
-        if (ios_stale_va_seen[i] == va)
+        unsigned s = (start + i) & (IOS_STALE_VA_MAX - 1);
+        if (ios_stale_va_seen[s] == va)
         {
-            if (++ios_stale_va_hits[i] == IOS_STALE_VA_HEAL_THRESHOLD)
+            ios_stale_va_clock[s] = now;
+            if (ios_stale_va_hits[s] >= IOS_STALE_VA_HEAL_THRESHOLD) return;   /* already queued */
+            if (++ios_stale_va_hits[s] == IOS_STALE_VA_HEAL_THRESHOLD)
             {
-                ios_stale_va_queue[ios_stale_va_tail % IOS_STALE_VA_MAX] = va;
+                if (ios_stale_va_tail - ios_stale_va_head >= IOS_STALE_VA_QUEUE)
+                {
+                    /* Queue full: try again on a later fault, don't lose it. */
+                    ios_stale_va_hits[s] = IOS_STALE_VA_HEAL_THRESHOLD - 1;
+                    return;
+                }
+                ios_stale_va_queue[ios_stale_va_tail % IOS_STALE_VA_QUEUE] = va;
                 ios_stale_va_tail++;
                 fprintf( stderr, "[stale-heal] 0x%llx crossed %d faults — queued for heal\n",
                          (unsigned long long)va, IOS_STALE_VA_HEAL_THRESHOLD );
             }
             return;
         }
+        if (!ios_stale_va_seen[s])
+        {
+            if (victim == IOS_STALE_VA_MAX || victim_age != 0xffffffffu)
+            { victim = s; victim_age = 0xffffffffu; }   /* an empty slot beats any eviction */
+            continue;
+        }
+        /* Eviction candidate: the not-yet-queued entry that faulted longest ago. */
+        if (ios_stale_va_hits[s] < IOS_STALE_VA_HEAL_THRESHOLD && victim_age != 0xffffffffu &&
+            (victim == IOS_STALE_VA_MAX || now - ios_stale_va_clock[s] > victim_age))
+        {
+            victim = s;
+            victim_age = now - ios_stale_va_clock[s];
+        }
     }
-    if (n >= IOS_STALE_VA_MAX)
-    {
-        /* Table full: evict the coldest entry (boot one-shots sit at a
-         * handful of hits) so pathological late-comers — a new child's
-         * DXMT IAT — still get tracked. Only the single mach-handler
-         * thread calls this, so the read-modify-write is safe. */
-        int min_i = 0;
-        uint32_t min_h = ios_stale_va_hits[0];
-        for (i = 1; i < n; i++)
-            if (ios_stale_va_hits[i] < min_h) { min_h = ios_stale_va_hits[i]; min_i = i; }
-        if (min_h >= IOS_STALE_VA_HEAL_THRESHOLD) return;  /* everything hot — drop */
-        ios_stale_va_seen[min_i] = va;
-        ios_stale_va_hits[min_i] = 1;
-        return;
-    }
-    ios_stale_va_seen[n] = va;
-    ios_stale_va_hits[n] = 1;
-    ios_stale_va_seen_count = n + 1;
+    if (victim == IOS_STALE_VA_MAX) return;   /* window holds only queued VAs — drop */
+    if (!ios_stale_va_seen[victim]) ios_stale_va_seen_count++;
+    ios_stale_va_seen[victim] = va;
+    ios_stale_va_hits[victim] = 1;
+    ios_stale_va_clock[victim] = now;
 }
 
 static void *ios_stale_va_scanner( void *arg )
@@ -527,13 +819,15 @@ static void *ios_stale_va_scanner( void *arg )
      * MADEIRA_NO_HEAL=1 reverts to dry-run reporting. */
     int do_heal = getenv( "MADEIRA_NO_HEAL" ) == NULL;
     pthread_setname_np( "wine-stale-heal" );
+    fprintf( stderr, "[stale-heal] table %d slots hashed, probe %d, LRU eviction (stale-heal-table)\n",
+             IOS_STALE_VA_MAX, IOS_STALE_VA_PROBE );
     { extern void ios_eco_native_self( const char *who ); ios_eco_native_self( "wine-stale-heal" ); }   /* madeira-bcd eco-native */
     for (;;)
     {
         usleep( 100000 );
         while (ios_stale_va_head != ios_stale_va_tail)
         {
-            uint64_t va = ios_stale_va_queue[ios_stale_va_head % IOS_STALE_VA_MAX];
+            uint64_t va = ios_stale_va_queue[ios_stale_va_head % IOS_STALE_VA_QUEUE];
             ios_stale_va_head++;
             if (do_heal)
                 ios_jit_patch_stale_pointer( va );
@@ -628,12 +922,26 @@ void ios_watch_after_protect( const void *base, size_t size, const char *why )
                  (void *)ios_watch_page, errno, why );
 }
 
+/* madeira [stp-sd] rev=stp-sd-1: on unless env MADEIRA_STP_SD_EMUL = 0. Logs its state once. */
+static int ios_stp_sd_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_STP_SD_EMUL" );
+        on = !(e && e[0] == '0' && !e[1]);
+        dprintf( 2, "[stp-sd] rev=stp-sd-1 %s (S/D pair stores onto RX-forced alias pages; MADEIRA_STP_SD_EMUL = 0 turns it off)\n",
+                 on ? "on" : "off" );
+    }
+    return on;
+}
+
 /* ml1205: dump a thread's block-entry ring (FEX writes it when MADEIRA_BLOCK_RING is set and
  * publishes the pointer at TEB+0x1710). Oldest first, newest last, 16 x86 bytes per entry so a
  * one-instruction fragment decodes from the line. Checked reads throughout. */
-static void ios_block_ring_dump( uintptr_t teb, unsigned max_entries, const char *why )
+void ios_block_ring_dump( uintptr_t teb, unsigned max_entries, const char *why )   /* not static: bo3-ring-sample calls it from server_ios.c */
 {
-    enum { RING_N = 4096 };
+    uint64_t RING_N = 4096;   /* [crashmailer-exit-probe]: the real size is ring[-1] */
     uint64_t ring = 0, idx = 0, *ents = NULL;
     mach_vm_size_t got = 0;
     unsigned n, i, start;
@@ -647,6 +955,15 @@ static void ios_block_ring_dump( uintptr_t teb, unsigned max_entries, const char
     }
     if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)ring, 8, (mach_vm_address_t)&idx, &got ) != KERN_SUCCESS || got != 8)
         return;
+    {
+        /* madeira [crashmailer-exit-probe] rev=crashmailer-exit-probe-2: FEX stores the ring size in ring[-1]
+         * (4096, or 65536 for Overwatch.exe). A value that is not a power of two up to 65536 means an older FEX:
+         * keep 4096. */
+        uint64_t n_ring = 0;
+        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(ring - 8), 8, (mach_vm_address_t)&n_ring, &got ) == KERN_SUCCESS
+            && got == 8 && n_ring >= 4096 && n_ring <= 65536 && !(n_ring & (n_ring - 1)))
+            RING_N = n_ring;
+    }
     ents = malloc( RING_N * sizeof(uint64_t) );
     if (!ents) return;
     if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(ring + 8), RING_N * sizeof(uint64_t),
@@ -1065,15 +1382,38 @@ static int ios_thread_port_gone( thread_t port )
  * unexpected query failure counts as alive (keep the memory). */
 int ios_thread_registry_range_busy( uintptr_t base, uintptr_t size )
 {
+    extern int ios_peb_is_dead( const void *peb );
+    static int reap_dead = -1;
     int count = ios_thread_registry_count(), i;
 
     for (i = 0; i < count; i++)
     {
         uintptr_t teb = ios_thread_registry[i].teb;
         thread_t port = ios_thread_registry[i].mach_thread;
+        struct thread_basic_info info;
+        mach_msg_type_number_t length = THREAD_BASIC_INFO_COUNT;
+        kern_return_t kr;
+        void *peb = NULL;
+        vm_size_t got = sizeof(peb);
 
         if (!port || !teb || teb < base || teb - base >= size) continue;
-        if (!ios_thread_port_gone( port )) return 1;
+        kr = thread_info( port, THREAD_BASIC_INFO, (thread_info_t)&info, &length );
+        if (kr == KERN_INVALID_ARGUMENT || kr == MACH_SEND_INVALID_DEST || kr == KERN_TERMINATED) continue;
+        /* [wow-reap]: a thread of an EXITED process that is held suspended (the [zombie] rule's or
+         * ios_thread_registry_end_dead_range's fallback when thread_terminate is refused) never runs again, so it cannot
+         * touch the window: it does not hold it. Without this, two such threads can keep two windows and a launcher
+         * finds no window for its next helper. Its TEB is read before the window goes. MADEIRA_WOW_REAP_DEAD=0 (the
+         * same switch as the reaper in virtual_ios.c) counts them as alive, as before. */
+        if (reap_dead < 0)
+        {
+            const char *e = getenv( "MADEIRA_WOW_REAP_DEAD" );
+            reap_dead = !(e && e[0] == '0');
+        }
+        if (reap_dead && kr == KERN_SUCCESS && info.suspend_count > 0 &&
+            vm_read_overwrite( mach_task_self(), (vm_address_t)(teb + offsetof(TEB, Peb)), sizeof(peb),
+                               (vm_address_t)&peb, &got ) == KERN_SUCCESS && got == sizeof(peb) && ios_peb_is_dead( peb ))
+            continue;
+        return 1;
     }
     return 0;
 }
@@ -1496,6 +1836,180 @@ static void ios_lock_census(void)
 uintptr_t ios_beacon_teb_list[4];
 int ios_beacon_teb_count;
 
+/* ml2250: SRW-LOCK HANGS IN 32-BIT PROCESSES (logs 116-119, 2026-10-28).
+ *
+ * Steam's 32-bit web helper stopped at start in three runs of four: its renderer
+ * thread waited without a timeout at an address inside libcef.dll's data that is
+ * 2 mod 4 with the word there reading 2. That is Wine's SRW lock: an exclusive
+ * acquire waits on the `owners` half (offset 2), and 2 means two shared owners
+ * that never let go. The census showed only the waiter, so the holders stayed
+ * unknown.
+ *
+ * Each census cycle, a 32-bit thread waiting like that for
+ * env.MADEIRA_SRW_HANG_DIAG_S (30; 0 = off) has every 32-bit thread of its
+ * process logged once: the x86 registers from the WoW64 CPU area (FEX stores
+ * them before every system call, so a thread parked in a wait has them current),
+ * the EBP chain and the module-resolved words above ESP, named from the
+ * process's own loader list. env.MADEIRA_SRW_HANG_KILL_S (unset = never, the
+ * Steam Big Picture list sets 40) also asks the wineserver to end that process
+ * once the wait is that old (fd_ios.c, on the server's own thread, as a
+ * TerminateProcess from another process would), so a parent that restarts its
+ * helper gets a new one. At most 3 such ends per app run. */
+volatile unsigned int ios_hang_kill_pid;   /* taken and cleared by the wineserver's main loop */
+
+#define IOS_WOW_MODS 160
+struct ios_wow_mod { uint32_t base, size; char name[32]; };
+
+static int ios_wow_rd( uint64_t a, void *out, size_t n )
+{
+    mach_vm_size_t got = 0;
+    return a > 0x10000 && mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)a, n,
+                                                  (mach_vm_address_t)(uintptr_t)out, &got ) == KERN_SUCCESS && got == n;
+}
+
+/* The 32-bit process's modules, from PEB32->Ldr's load-order list (B = its window). */
+static int ios_wow_mods( uint64_t B, uint64_t teb64, struct ios_wow_mod *mods )
+{
+    uint32_t peb = 0, ldr = 0, head, link;
+    int n = 0, steps = 0;
+
+    if (!ios_wow_rd( teb64 + 0x2000 + 0x30, &peb, 4 ) || !peb ||
+        !ios_wow_rd( B + peb + 0x0c, &ldr, 4 ) || !ldr) return 0;
+    head = ldr + 0x0c;
+    if (!ios_wow_rd( B + head, &link, 4 )) return 0;
+    while (link && link != head && n < IOS_WOW_MODS && steps++ < 512)
+    {
+        uint32_t ent[13];   /* LDR_DATA_TABLE_ENTRY32 up to BaseDllName */
+        uint16_t wname[31];
+        int k, len;
+
+        if (!ios_wow_rd( B + link, ent, sizeof(ent) )) break;
+        mods[n].base = ent[6]; mods[n].size = ent[8];
+        len = (ent[11] & 0xffff) / 2;
+        if (len > 31) len = 31;
+        memset( wname, 0, sizeof(wname) );
+        if (!len || !ios_wow_rd( B + ent[12], wname, len * 2 )) len = 0;
+        for (k = 0; k < len; k++) mods[n].name[k] = (wname[k] >= 0x20 && wname[k] < 0x7f) ? (char)wname[k] : '?';
+        mods[n].name[len] = 0;
+        if (mods[n].base && mods[n].size) n++;
+        link = ent[0];
+    }
+    return n;
+}
+
+static const struct ios_wow_mod *ios_wow_mod_at( uint32_t va, const struct ios_wow_mod *mods, int n )
+{
+    int i;
+    for (i = 0; i < n; i++) if (va >= mods[i].base && va - mods[i].base < mods[i].size) return &mods[i];
+    return NULL;
+}
+
+static void ios_wow_dump_process( uint64_t B, uint32_t pid, uint64_t any_teb, int count )
+{
+    static struct ios_wow_mod mods[IOS_WOW_MODS];   /* census thread only */
+    int nmods = ios_wow_mods( B, any_teb, mods ), i, shown = 0;
+
+    dprintf( 2, "[srw-hang] ml2250 pid=%04x window=0x%llx: every 32-bit thread of the process, %d modules\n",
+             pid, (unsigned long long)B, nmods );
+    for (i = 0; i < count && shown < 128; i++)
+    {
+        extern int ios_alert_waiter_lookup( unsigned int tid, const void **addr, int *age_s, int *inf );
+        uint64_t teb = ios_thread_registry[i].teb, cpu = 0, tpid = 0, ttid = 0;
+        uint32_t ctx[0x34], ebp, eip, esp, w = 0;
+        uint16_t machine = 0;
+        const void *waddr = NULL;
+        int wage = 0, winf = 0, f;
+        char bt[400], st[400];
+        size_t bl = 0, sl = 0;
+        const struct ios_wow_mod *m;
+
+        if (!teb || (teb & ~0xffffffffull) != B) continue;
+        if (!ios_wow_rd( teb + 0x40, &tpid, 8 ) || (uint32_t)tpid != pid || !ios_wow_rd( teb + 0x48, &ttid, 8 )) continue;
+        if (!ios_wow_rd( teb + 0x1488, &cpu, 8 ) || !cpu || !ios_wow_rd( cpu + 2, &machine, 2 ) || machine != 0x14c) continue;
+        if (!ios_wow_rd( cpu + 4, ctx, sizeof(ctx) )) continue;
+        ebp = ctx[0xb4 / 4]; eip = ctx[0xb8 / 4]; esp = ctx[0xc4 / 4];
+        shown++;
+        if (ios_alert_waiter_lookup( (unsigned int)ttid, &waddr, &wage, &winf ))
+            ios_wow_rd( (uint64_t)(uintptr_t)waddr & ~3ull, &w, 4 );
+        bt[0] = st[0] = 0;
+        for (f = 0; f < 16 && ebp > 0x1000 && bl < sizeof(bt) - 48; f++)
+        {
+            uint32_t rec[2];
+            if (!ios_wow_rd( B + ebp, rec, sizeof(rec) )) break;
+            m = ios_wow_mod_at( rec[1], mods, nmods );
+            bl += snprintf( bt + bl, sizeof(bt) - bl, " %s+0x%x", m ? m->name : "?", m ? rec[1] - m->base : rec[1] );
+            if (rec[0] <= ebp) break;
+            ebp = rec[0];
+        }
+        for (f = 0; f < 256 && sl < sizeof(st) - 48; f++)
+        {
+            uint32_t v;
+            if (!ios_wow_rd( B + esp + 4u * f, &v, 4 )) break;
+            if ((m = ios_wow_mod_at( v, mods, nmods )))
+                sl += snprintf( st + sl, sizeof(st) - sl, " +%x:%s+0x%x", 4 * f, m->name, v - m->base );
+        }
+        m = ios_wow_mod_at( eip, mods, nmods );
+        dprintf( 2, "[srw-hang] tid=%04x eip=%08x(%s+0x%x) esp=%08x ebp=%08x wait=%p %ds %s w=%08x\n",
+                 (unsigned)ttid, eip, m ? m->name : "?", m ? eip - m->base : 0, esp, ctx[0xb4 / 4],
+                 waddr, wage, waddr ? (winf ? "INF" : "TMO") : "-", w );
+        dprintf( 2, "[srw-hang]   ebp:%s\n", bt );
+        dprintf( 2, "[srw-hang]   stack:%s\n", st );
+    }
+}
+
+static int ios_srw_hang_env( const char *name, int fallback )
+{
+    const char *e = getenv( name );
+    return e && *e ? atoi( e ) : fallback;
+}
+
+static void ios_srw_hang_census( int count )
+{
+    static int diag_s = -2, kill_s = -2, kills;
+    static uint32_t dumped[8], killed[8];
+    static int ndumped, nkilled;
+    int i, j;
+
+    if (diag_s == -2) { diag_s = ios_srw_hang_env( "MADEIRA_SRW_HANG_DIAG_S", 30 ); kill_s = ios_srw_hang_env( "MADEIRA_SRW_HANG_KILL_S", 0 ); }
+    if (diag_s <= 0 && kill_s <= 0) return;
+    for (i = 0; i < count; i++)
+    {
+        extern int ios_alert_waiter_lookup( unsigned int tid, const void **addr, int *age_s, int *inf );
+        uint64_t teb = ios_thread_registry[i].teb, cpu = 0, tpid = 0, ttid = 0;
+        uint16_t machine = 0, owners = 0;
+        const void *waddr = NULL;
+        int wage = 0, winf = 0, seen;
+
+        if (!teb || !ios_wow_rd( teb + 0x1488, &cpu, 8 ) || !cpu ||
+            !ios_wow_rd( cpu + 2, &machine, 2 ) || machine != 0x14c) continue;
+        if (!ios_wow_rd( teb + 0x40, &tpid, 8 ) || !ios_wow_rd( teb + 0x48, &ttid, 8 )) continue;
+        if (!ios_alert_waiter_lookup( (unsigned int)ttid, &waddr, &wage, &winf ) || !winf) continue;
+        if (((uintptr_t)waddr & 3) != 2 || !ios_wow_rd( (uint64_t)(uintptr_t)waddr, &owners, 2 ) || !owners) continue;
+        if (diag_s > 0 && wage >= diag_s)
+        {
+            for (seen = 0, j = 0; j < ndumped; j++) if (dumped[j] == (uint32_t)tpid) seen = 1;
+            if (!seen && ndumped < 8)
+            {
+                dumped[ndumped++] = (uint32_t)tpid;
+                dprintf( 2, "[srw-hang] ml2250 tid=%04x of pid %04x waits %ds for an SRW lock at %p held by %u shared owner(s)%s\n",
+                         (unsigned)ttid, (unsigned)tpid, wage, waddr, owners, owners == 0xffff ? " (exclusive)" : "" );
+                ios_wow_dump_process( teb & ~0xffffffffull, (uint32_t)tpid, teb, count );
+            }
+        }
+        if (kill_s > 0 && wage >= kill_s && kills < 3)
+        {
+            for (seen = 0, j = 0; j < nkilled; j++) if (killed[j] == (uint32_t)tpid) seen = 1;
+            if (seen || nkilled >= 8) continue;
+            killed[nkilled++] = (uint32_t)tpid;
+            kills++;
+            dprintf( 2, "[srw-hang] ml2250 pid %04x has waited %ds on that lock: asking the server to end it "
+                     "(env.MADEIRA_SRW_HANG_KILL_S=%d, end %d of 3)\n", (unsigned)tpid, wage, kill_s, kills );
+            __atomic_store_n( &ios_hang_kill_pid, (unsigned int)tpid, __ATOMIC_RELEASE );
+            return;   /* one per cycle: the server takes one pid at a time */
+        }
+    }
+}
+
 #define IOS_PUMP_MAX 4
 extern void ios_alert_ring_dump(void);   /* ml439 (#74): unix/sync.c alert-flow probe */
 extern void ios_alert_waiter_dump(void); /* ml440 (#74): >60s parkers + their lock words */
@@ -1511,6 +2025,7 @@ void ios_pump_sample(void)
 
     ios_alert_ring_dump();   /* ml439: static ring during a parked-stall = wakes dying PE-side */
     ios_alert_waiter_dump(); /* ml440: name the lock the parked crowd is starving on */
+    ios_srw_hang_census( count );   /* ml2250: who holds a 32-bit SRW lock a thread starves on */
     /* ml447: orphan-lock detector — collect live threads' TEB Instr[6]
      * CodeBufferWriteMutex stamps; a held-exclusive SRW with >=3 waiters that
      * NO live thread stamps (3 cycles running) has a vanished dead owner. */
@@ -1733,6 +2248,20 @@ void ios_reclaim_note_page( unsigned long long pg )
     ios_rr_pages[slot % IOS_RRPAGE_MAX] = pg;
 }
 
+/* ml1298b: the emulator's host arena as ios_reserve_fex_arena published it
+ * (virtual_ios.c), else the hardware band it takes by default. The recovery
+ * paths below repair EMULATOR pages in it (restore R|X, or a fresh zero page for
+ * a reclaimed code-cache page); with arena-mb moving the arena, the hardware
+ * band holds guest memory instead, where the same repair would hide a real
+ * access violation or zero live data. */
+extern ULONG_PTR ios_fex_arena_base_unix, ios_fex_arena_end_unix;
+static inline int ios_in_fex_arena( unsigned long long a )
+{
+    if (ios_fex_arena_end_unix > ios_fex_arena_base_unix)
+        return a >= ios_fex_arena_base_unix && a < ios_fex_arena_end_unix;
+    return a >= 0x7C00000000ULL && a < 0x8000000000ULL;
+}
+
 void ios_reclaim_pages_report( const char *when, unsigned long long fault_addr );
 void ios_reclaim_pages_report( const char *when, unsigned long long fault_addr )
 {
@@ -1841,7 +2370,8 @@ static uintptr_t ios_write_alias( uintptr_t addr )
     uintptr_t rw = (uintptr_t)ios_jit_rw_base_global;
     size_t size = ios_jit_pool_size_global;
 
-    if (rx && rw && ((addr >= rx && addr - rx < size) || ios_jit_low_contains( addr )))
+    (void)size;
+    if (rx && rw && (ios_jit_rx_in_pool( addr ) || ios_jit_low_contains( addr )))
         return rw + (addr - rx);
     return ios_jit_anon_alias_lookup( addr );
 }
@@ -1860,9 +2390,52 @@ static int ios_alias_write_is_trapped( uintptr_t addr )
     uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
     int prot;
 
-    if ((rx && addr >= rx && addr - rx < ios_jit_pool_size_global) || ios_jit_low_contains( addr )) return 0;
+    if (ios_jit_rx_in_pool( addr ) || ios_jit_low_contains( addr )) return 0;   /* pool-pair-below: a hole is not pool */
+    (void)rx;
     prot = ios_page_expected_prot( (const void *)addr );
     return prot >= 0 && !(prot & PROT_WRITE);
+}
+
+/* madeira ml-erE194 [split-store-trap]: env.MADEIRA_SPLIT_STORE_TRAP = 0 turns it off (default on).
+ * The ml1276 (SIMD STR register offset) and ml1283 (immediate pair / SIMD STUR) store emulators split
+ * a store at a 16 KB page and write each part through its alias, but tested only the faulting address
+ * for FEX's logical write protection (ios_alias_write_is_trapped). ios_alias_write tests both ends of
+ * every fragment. With this on they do the same: a part on a write-protected guest page stops the
+ * store before anything is written and the fault goes to the guest (FEX) at that page. Read once. */
+static int ios_er_split_trap = -1;
+
+static int ios_er_split_trap_on( void )
+{
+    int v = __atomic_load_n( &ios_er_split_trap, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_SPLIT_STORE_TRAP" );
+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;   /* "0" = old: only the fault address is tested */
+        __atomic_store_n( &ios_er_split_trap, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+/* ml-erE194: the trapped 4 KB page of one store part [a, a+len), or 0. A part is at most 16 bytes,
+ * so its two ends cover every 4 KB protection page it touches (the ios_alias_write rule). */
+static uintptr_t ios_er_split_part_trapped( uint64_t a, unsigned len )
+{
+    if (ios_alias_write_is_trapped( (uintptr_t)a )) return (uintptr_t)a;
+    if (ios_alias_write_is_trapped( (uintptr_t)(a + len - 1) )) return (uintptr_t)(a + len - 1) & ~(uintptr_t)0xfff;
+    return 0;
+}
+
+/* Base writeback for the GPR STR/STRB/STRH (immediate, 9-bit) cases of the
+ * write-fault store emulator: post-index (bits 11:10 = 01) and pre-index (11)
+ * add the signed imm9 to Rn once the store has landed. Rn 31 is SP and 29/30
+ * are FP/LR, which live outside __x[] (it has 29 entries). */
+static void ios_store_imm9_writeback( arm_thread_state64_t *st, int rn, int imm9 )
+{
+    if (rn == 31) st->__sp = (uint64_t)((int64_t)st->__sp + imm9);
+    else if (rn == 30) st->__lr = (uint64_t)((int64_t)st->__lr + imm9);
+    else if (rn == 29) st->__fp = (uint64_t)((int64_t)st->__fp + imm9);
+    else st->__x[rn] = (uint64_t)((int64_t)st->__x[rn] + imm9);
 }
 
 /* Adjacent guest pages need not occupy adjacent pool slots. Validate every
@@ -2020,6 +2593,106 @@ static int ios_mach_emulate_casp(uint32_t insn, uintptr_t rw_addr, uint64_t gpr[
     return 1;
 }
 
+/* ml2190: a misaligned SWP that stays inside one 16-byte granule.
+ *
+ * The Escapists 2 (32-bit Unity, its own mono.dll) died at load: Mono rewrote
+ * the rel32 of a call in its own RWX code buffer with an x86 XCHG, FEX ran it as
+ * `swpal w4, w4, [x24]` (0xb8e48304) on 0x...0207 (3 mod 4), the page was the
+ * RX view of a JIT-pool alias, and ml626 refused it as unaligned. The fault
+ * went back to the guest as c0000005, Mono's handler VirtualProtect'ed the
+ * byte to PAGE_EXECUTE_READWRITE and retried, and ml461 counted 2,000
+ * identical redeliveries before terminating the process.
+ *
+ * With FEAT_LSE2 a misaligned LSE atomic that does not cross a 16-byte
+ * boundary neither alignment-faults nor loses single-copy atomicity, so the
+ * same hardware SWPAL on the RW alias is the genuine atomic (the faulting one
+ * hit a permission fault, not an alignment fault, for exactly that reason).
+ * A swap that crosses 16 bytes, or a host without LSE2, still returns 0 and is
+ * refused as before. SWPAL whatever A/R ask for, as the aligned case does.
+ * (MADEIRA_WOW_RWX_PLAIN=1 keeps such a 32-bit buffer out of the pool alias
+ * altogether; this is for when it is aliased.)
+ * The sysctl is read once; no Wine logging here. */
+static int ios_host_lse2 = -1;
+static int ios_mach_swp_lse2( uintptr_t rw_addr, int size_lg2, uint64_t in, uint64_t *old )
+{
+    const unsigned nbytes = 1u << size_lg2;
+
+    if (ios_host_lse2 < 0)
+    {
+        int v = 0;
+        size_t len = sizeof(v);
+        if (sysctlbyname( "hw.optional.arm.FEAT_LSE2", &v, &len, NULL, 0 )) v = 0;
+        ios_host_lse2 = v ? 1 : 0;
+    }
+    if (!ios_host_lse2 || !rw_addr || (rw_addr & 15) + nbytes > 16) return 0;
+    switch (size_lg2)
+    {
+    case 1:
+    {
+        uint32_t v = (uint16_t)in, o;
+        asm volatile(".arch_extension lse\n\tswpalh %w1, %w0, [%2]"
+                     : "=&r"(o) : "r"(v), "r"(rw_addr) : "memory");
+        *old = o;
+        return 1;
+    }
+    case 2:
+    {
+        uint32_t v = (uint32_t)in, o;
+        asm volatile(".arch_extension lse\n\tswpal %w1, %w0, [%2]"
+                     : "=&r"(o) : "r"(v), "r"(rw_addr) : "memory");
+        *old = o;
+        return 1;
+    }
+    case 3:
+    {
+        uint64_t o;
+        asm volatile(".arch_extension lse\n\tswpal %1, %0, [%2]"
+                     : "=&r"(o) : "r"(in), "r"(rw_addr) : "memory");
+        *old = o;
+        return 1;
+    }
+    }
+    return 0;
+}
+
+/* [swp-noop] A misaligned SWP that crosses a 16-byte granule, whose memory already holds the
+ * value it would store.
+ *
+ * The Escapists 2 (32-bit Unity, its own mono.dll) runs millions of 4-byte XCHGs from Mono's code
+ * patching; every one crosses a 16-byte boundary (offsets 13, 14, 15), so the ml2190 LSE2 SWPAL
+ * cannot take it and the fault went on to FEX's slow unaligned-atomic emulation. Mono writes the
+ * value that is already there, so the swap changes nothing: it only has to return that value.
+ * Such a swap is complete as a read: old == new, nothing is written, so nothing needs flushing
+ * in FEX either. The bytes are read twice with a full barrier around each read, and both reads
+ * must equal the new value: a read that tore across the boundary while another thread wrote
+ * cannot match twice, so a swap that really has to change something is refused here (returns 0)
+ * and goes on to the old path unchanged. A concurrent write of the same value is harmless.
+ * env.MADEIRA_SWP_NOOP = 0 turns it off. Read once; no Wine logging here. */
+static int ios_swp_noop_on = -1;
+static int ios_mach_swp_noop( uintptr_t rw_addr, int size_lg2, uint64_t in, uint64_t *old )
+{
+    const unsigned n = 1u << size_lg2;
+    uint64_t want, a = 0, b = 0;
+    unsigned i;
+
+    if (ios_swp_noop_on < 0)
+    {
+        const char *e = getenv( "MADEIRA_SWP_NOOP" );
+        ios_swp_noop_on = !(e && e[0] == '0');
+    }
+    if (!ios_swp_noop_on || !rw_addr || n < 2 || n > 8) return 0;
+    want = n == 8 ? in : in & ((1ULL << (n * 8)) - 1);
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    for (i = 0; i < n; i++) a |= (uint64_t)((volatile uint8_t *)rw_addr)[i] << (8 * i);
+    if (a != want) return 0;
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    for (i = 0; i < n; i++) b |= (uint64_t)((volatile uint8_t *)rw_addr)[i] << (8 * i);
+    __atomic_thread_fence( __ATOMIC_SEQ_CST );
+    if (b != want) return 0;
+    *old = a;
+    return 1;
+}
+
 /* ml938/ml939: defined far below, next to the store emulator they reuse.
  * Declared here because the Mach exception thread is the primary caller and
  * sits earlier in the file. */
@@ -2134,6 +2807,173 @@ static int ios_fault_read_insn( uint64_t fault_pc, uint32_t *out )
     return 1;
 }
 
+/* madeira ml-erE190 [fault-safe-reads]: env.MADEIRA_FAULT_SAFE_READS = 0 turns it off (default on).
+ * Several fault-handler log lines read code words, the TEB or the FEX CPU area with plain loads.
+ * On the BSD SIGSEGV/SIGBUS handlers (installed without SA_NODEFER) a fault in such a load is a
+ * blocked nested signal; on the Mach exception thread (wine-x18-exc) it is sent to the task port
+ * that only that thread serves. Either way the app dies or freezes with no line. ml982 converted
+ * three sites; these helpers do the same for the others: mach_vm_read_overwrite, which cannot
+ * fault, and 0 when the address cannot be read. "0" restores the plain loads. Read once. */
+static int ios_er_safe_reads = -1;
+
+static int ios_er_safe_reads_on( void )
+{
+    int v = __atomic_load_n( &ios_er_safe_reads, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_FAULT_SAFE_READS" );
+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;   /* "0" = old plain loads */
+        __atomic_store_n( &ios_er_safe_reads, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+static uint32_t ios_er_rd32( uintptr_t addr )   /* ml-erE190 */
+{
+    uint32_t v = 0;
+    mach_vm_size_t got = 0;
+
+    if (!ios_er_safe_reads_on()) return *(const uint32_t *)addr;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)addr, sizeof(v),
+                                (mach_vm_address_t)(uintptr_t)&v, &got ) != KERN_SUCCESS || got != sizeof(v)) return 0;
+    return v;
+}
+
+static uint64_t ios_er_rd64( uintptr_t addr )   /* ml-erE190 */
+{
+    uint64_t v = 0;
+    mach_vm_size_t got = 0;
+
+    if (!ios_er_safe_reads_on()) return *(const uint64_t *)addr;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)addr, sizeof(v),
+                                (mach_vm_address_t)(uintptr_t)&v, &got ) != KERN_SUCCESS || got != sizeof(v)) return 0;
+    return v;
+}
+
+/* [excl-store]: the instructions an exclusive pair holds between its LDXR/LDAXR and its
+ * STXR/STLXR, as operations on the loaded value (ml1284's emulation below).
+ *
+ *   add:  ADD/SUB immediate, Rd == Rn == the loaded register (arg = what it adds, two's complement)
+ *   and/orr/eor: AND, ORR, EOR, BIC, ORN, EON (shifted register, no shift), Rd == Rn == the loaded
+ *                register, Rm another register (arg = its value, inverted for BIC/ORN/EON)
+ * Anything else that writes the loaded register is not understood (the caller refuses). A pair
+ * with a logical operation cannot be replayed as a compare-and-swap on the value the load
+ * saw (AND loses it), so the emulation applies the operations to the memory's current value
+ * instead, in a compare-and-swap loop: the result a retry of the guest's loop would reach.
+ * env.MADEIRA_EXCL_LOGICAL = 0 understands ADD/SUB only, and a pair with a logical operation is
+ * refused as before. */
+enum { IOS_EXCL_ADD, IOS_EXCL_AND, IOS_EXCL_ORR, IOS_EXCL_EOR };
+typedef struct { int kind; uint64_t arg; int rm; } ios_excl_op;
+
+static int ios_excl_logical_on( void )
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_EXCL_LOGICAL" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static int ios_excl_decode_op( uint32_t insn, int ld_rt, int size, const uint64_t *x, ios_excl_op *op )
+{
+    const int rd = insn & 0x1f, rn = (insn >> 5) & 0x1f, rm = (insn >> 16) & 0x1f;
+
+    if (rd != ld_rt || rn != ld_rt || (insn >> 31) != (size == 3)) return 0;
+    if ((insn & 0x1f800000) == 0x11000000)             /* ADD/SUB(S) immediate */
+    {
+        uint64_t imm = (insn >> 10) & 0xfff;
+        if (insn & 0x400000) imm <<= 12;
+        op->kind = IOS_EXCL_ADD; op->rm = -1;
+        op->arg = (insn & 0x40000000) ? (uint64_t)0 - imm : imm;
+        return 1;
+    }
+    if ((insn & 0x1f000000) == 0x0a000000 && ios_excl_logical_on())   /* logical, shifted register */
+    {
+        const unsigned opc = (insn >> 29) & 3;
+        if (opc == 3 || ((insn >> 22) & 3) != 0 || ((insn >> 10) & 0x3f) != 0 || rm == ld_rt) return 0;   /* ANDS; shifted; Rm is the loaded register */
+        op->kind = opc == 0 ? IOS_EXCL_AND : opc == 1 ? IOS_EXCL_ORR : IOS_EXCL_EOR;
+        op->arg = rm == 31 ? 0 : x[rm];
+        if (insn & 0x200000) op->arg = ~op->arg;       /* BIC / ORN / EON */
+        op->rm = rm;
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t ios_excl_apply( const ios_excl_op *ops, int n, uint64_t v, uint64_t mask )
+{
+    int i;
+    for (i = 0; i < n; i++)
+    {
+        switch (ops[i].kind)
+        {
+        case IOS_EXCL_ADD: v += ops[i].arg; break;
+        case IOS_EXCL_AND: v &= ops[i].arg; break;
+        case IOS_EXCL_ORR: v |= ops[i].arg; break;
+        default:           v ^= ops[i].arg; break;
+        }
+        v &= mask;
+    }
+    return v;
+}
+
+/* The compare-and-swap loop: *result = the value written. size is the access size's log2. */
+static void ios_excl_rmw( void *p, unsigned size, const ios_excl_op *ops, int n, uint64_t mask, uint64_t *result )
+{
+    switch (size)
+    {
+    case 0: { uint8_t  c = __atomic_load_n( (uint8_t  *)p, __ATOMIC_SEQ_CST ), w;
+              do w = (uint8_t) ios_excl_apply( ops, n, c, mask ); while (!__atomic_compare_exchange_n( (uint8_t  *)p, &c, w, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+              *result = w; break; }
+    case 1: { uint16_t c = __atomic_load_n( (uint16_t *)p, __ATOMIC_SEQ_CST ), w;
+              do w = (uint16_t)ios_excl_apply( ops, n, c, mask ); while (!__atomic_compare_exchange_n( (uint16_t *)p, &c, w, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+              *result = w; break; }
+    case 2: { uint32_t c = __atomic_load_n( (uint32_t *)p, __ATOMIC_SEQ_CST ), w;
+              do w = (uint32_t)ios_excl_apply( ops, n, c, mask ); while (!__atomic_compare_exchange_n( (uint32_t *)p, &c, w, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+              *result = w; break; }
+    default:{ uint64_t c = __atomic_load_n( (uint64_t *)p, __ATOMIC_SEQ_CST ), w;
+              do w = ios_excl_apply( ops, n, c, mask ); while (!__atomic_compare_exchange_n( (uint64_t *)p, &c, w, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ));
+              *result = w; break; }
+    }
+}
+
+/* [x18-emul3]: sign-extending loads off a zeroed x18.
+ *
+ * iOS zeroes x18 when it preempts a thread, and the Mach handler repairs a TEB access that
+ * faults on the small offset by doing the load itself (the "[x18-emul3]" cases in
+ * ios_mach_exception_thread). It decoded the zero-extending unsigned-offset loads (LDR X, LDR W,
+ * LDRB, LDRH) but not the sign-extending ones, so the access was declined as "UNRECOGNIZED" and
+ * the thread died: `ldrsw x28, [x18, #0x180c]` (0xb9980e5c) is FEX's read of the 64-bit TEB's
+ * WowTebOffset in the WOW64 entry code, reached by 32-bit programs and 32-bit installer helpers
+ * alike. LDRSB/LDRSH take the same step. Returns 1 and the value for Rt when insn is one of these
+ * five encodings (unsigned immediate offset), else 0; the caller has ea = TEB + offset and writes
+ * Rt unless it is 31 (XZR). A W destination is zero-extended to 64 bits, as the CPU does.
+ * env.MADEIRA_X18_SIGNED_LOAD = 0 declines them as before. */
+static int ios_x18_signed_load( uint32_t insn, uintptr_t ea, uint64_t *val )
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_X18_SIGNED_LOAD" );
+        on = !(e && e[0] == '0');
+    }
+    if (!on) return 0;
+    switch (insn & 0xffc00000)
+    {
+    case 0xb9800000: *val = (uint64_t)(int64_t)*(int32_t *)ea; return 1;            /* LDRSW Xt */
+    case 0x39800000: *val = (uint64_t)(int64_t)*(int8_t *)ea; return 1;             /* LDRSB Xt */
+    case 0x39c00000: *val = (uint32_t)(int32_t)*(int8_t *)ea; return 1;             /* LDRSB Wt */
+    case 0x79800000: *val = (uint64_t)(int64_t)*(int16_t *)ea; return 1;            /* LDRSH Xt */
+    case 0x79c00000: *val = (uint32_t)(int32_t)*(int16_t *)ea; return 1;            /* LDRSH Wt */
+    default: return 0;
+    }
+}
+
 /* x18-derived base register.
  *
  * Wine's EC kernelbase TlsGetValue is `add x8, x18, w0, uxtw #3;
@@ -2192,6 +3032,33 @@ static int ios_x18_derived_base( uint64_t fault_pc, int rn )
  * ran and hit the 4096MB jetsam limit four seconds later. Pages mincore()
  * reports neither resident nor paged out were never written; they stay holes,
  * so file offsets still equal pool offsets (head copies and tail CodeBuffers). */
+/* [jit-dump]: the dump is opt-in now (env.MADEIRA_JIT_DUMP = 1 writes it again). A
+ * mach UNHANDLED is any fault the handler passes on to Wine's own exception path,
+ * i.e. every guest access violation a program or launcher catches itself, so the old
+ * default fired in ordinary sessions long before anything failed (often at start-up)
+ * and wrote close to 1 GB of pool to Documents each time, for a file too large to
+ * send. Without the switch a dump left by an earlier session is removed. */
+static int ios_jit_dump_enabled( void )
+{
+    /* 1: write Documents/fex-jit-dump.bin (the JIT pool, sparse) on the first mach UNHANDLED / SIGILL (ml1242); default 0. */
+    const char *jd = getenv( "MADEIRA_JIT_DUMP" );
+    return jd && jd[0] == '1';
+}
+
+/* Without the switch, remove a dump an earlier session left in Documents. */
+static void ios_jit_dump_remove_stale( void )
+{
+    const char *docs = getenv( "MADEIRA_DOCS_DIR" );
+    char path[512];
+    struct stat st;
+
+    if (ios_jit_dump_enabled() || !docs || !*docs) return;
+    if (snprintf( path, sizeof(path), "%s/fex-jit-dump.bin", docs ) >= (int)sizeof(path)) return;
+    if (stat( path, &st ) || unlink( path )) return;
+    dprintf( 2, "[jit-dump] removed %s (%lld MB) left by an earlier session; MADEIRA_JIT_DUMP=1 writes it again\n",
+             path, (long long)(st.st_size >> 20) );
+}
+
 static void ios_dump_jit_pool( const char *why )
 {
     extern void *ios_jit_rw_base_global;
@@ -2202,10 +3069,7 @@ static void ios_dump_jit_pool( const char *why )
     char path[512], vec[256];   /* one byte per page of a 1MB chunk, down to 4KB pages */
     int fd;
 
-    const char *jd = getenv( "MADEIRA_JIT_DUMP" );
-    /* 0: no Documents/fex-jit-dump.bin; by default the JIT pool is written (sparse) on the
-     * first mach UNHANDLED / SIGILL, and pulled with the log (ml1242) */
-    if ((jd && jd[0] == '0') || !ios_jit_rw_base_global || !total) return;
+    if (!ios_jit_dump_enabled() || !ios_jit_rw_base_global || !total) return;
     docs = getenv( "MADEIRA_DOCS_DIR" );
     snprintf( path, sizeof(path), "%s/fex-jit-dump.bin", docs ? docs : "/tmp" );
     if ((fd = open( path, O_WRONLY | O_CREAT | O_TRUNC, 0644 )) < 0)
@@ -2232,6 +3096,312 @@ done:
     close( fd );
     dprintf( 2, "[jit-dump] ml1242 %s: wrote %zu of %zu pool bytes to %s (untouched pages left as holes)\n",
              why, written, total, path );
+}
+
+/* 1 for an address inside the JIT pool or region C: the places FEX's generated code and its
+ * dispatcher thunks live, so x28 is the CpuStateFrame there. */
+static int ios_fault_pc_is_jit( uint64_t pc )
+{
+    extern void *ios_jit_rx_base_global;
+    extern size_t ios_jit_pool_size_global;
+    uint64_t rx = (uint64_t)(uintptr_t)ios_jit_rx_base_global;
+
+    return (rx && ios_jit_rx_in_pool( (uintptr_t)pc )) || ios_jit_low_contains( (uintptr_t)pc );   /* pool-pair-below */
+}
+
+/* A checked read (mach_vm_read_overwrite): 1 when all len bytes at addr were read. Never faults. */
+static int ios_fault_read( uint64_t addr, void *buf, size_t len )
+{
+    mach_vm_size_t got = 0;
+
+    return addr >= 0x10000 && mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)addr, len,
+                                                     (mach_vm_address_t)buf, &got ) == KERN_SUCCESS && got == len;
+}
+
+/* [wow-reap]: END THE LEFTOVER THREADS OF AN EXITED 32-BIT PROCESS, LAST RESORT.
+ *
+ * A launcher that starts a helper process every few seconds can find every start failing with "guest window reserve
+ * returned 0xc0000017" while windows are "still held by an exited process whose teardown did not complete": a worker
+ * thread of the exited process, busy in translated code, keeps its TEB inside the window, so the live-thread guard
+ * (ios_wow_reclaim_dead_windows) never lets the window go. Windows ends every thread of a process at ExitProcess; a
+ * thread that never leaves translated code here never notices.
+ *
+ * Called only by the window reservation (virtual_ios.c, ios_wow_reap_dead_windows; MADEIRA_WOW_REAP_DEAD=0 turns it
+ * off) when a 32-bit process could not get a window, for a dead window still held by threads. A thread is ended only
+ * when all of these hold:
+ *   - its TEB lies in the window and its Peb (read with vm_read_overwrite, the window is still mapped) is the dead
+ *     process's, which is on the dead-PEB list;
+ *   - after thread_suspend, its pc is in guest code (the window itself), in the JIT pool / region C (FEX's translated
+ *     code and thunks), or in libsystem_kernel (blocked in a system call). There it holds none of the app's own host
+ *     locks. Anywhere else (malloc, FEX's compiler, a Wine unix call) it is resumed and kept, and the window stays held.
+ * thread_terminate, as the [zombie] rule does; when iOS refuses it the thread stays suspended for good (parked), which
+ * ios_thread_registry_range_busy accepts. Returns how many threads were ended or parked; *kept counts those resumed. */
+int ios_thread_registry_end_dead_range( uintptr_t base, uintptr_t size, void *dead_peb, int *kept )
+{
+    extern int ios_peb_is_dead( const void *peb );
+    int count = ios_thread_registry_count(), i, ended = 0;
+    thread_t self = pthread_mach_thread_np( pthread_self() );
+    static int said;
+
+    if (kept) *kept = 0;
+    if (!dead_peb || !ios_peb_is_dead( dead_peb )) return 0;
+    for (i = 0; i < count; i++)
+    {
+        uintptr_t teb = ios_thread_registry[i].teb;
+        thread_t port = ios_thread_registry[i].mach_thread;
+        void *peb = NULL;
+        vm_size_t got = sizeof(peb);
+        arm_thread_state64_t st;
+        mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
+        const char *where = NULL;
+        Dl_info di;
+        uint64_t pc;
+        kern_return_t kr;
+
+        if (!port || port == self || !teb || teb < base || teb - base >= size) continue;
+        if (vm_read_overwrite( mach_task_self(), (vm_address_t)(teb + offsetof(TEB, Peb)), sizeof(peb),
+                               (vm_address_t)&peb, &got ) != KERN_SUCCESS || got != sizeof(peb) || peb != dead_peb)
+        {
+            if (kept) (*kept)++;
+            continue;
+        }
+        kr = thread_suspend( port );
+        if (kr == KERN_INVALID_ARGUMENT || kr == MACH_SEND_INVALID_DEST || kr == KERN_TERMINATED) continue;   /* already gone */
+        if (kr != KERN_SUCCESS) { if (kept) (*kept)++; continue; }
+        if (thread_get_state( port, ARM_THREAD_STATE64, (thread_state_t)&st, &n ) != KERN_SUCCESS)
+        {
+            thread_resume( port );
+            if (kept) (*kept)++;
+            continue;
+        }
+        pc = (uint64_t)__darwin_arm_thread_state64_get_pc( st );
+        if (pc >= base && pc - base < size) where = "guest code";
+        else if (ios_fault_pc_is_jit( pc )) where = "translated code";
+        else if (dladdr( (const void *)(uintptr_t)pc, &di ) && di.dli_fname && strstr( di.dli_fname, "libsystem_kernel" ))
+            where = "a system call";
+        if (!where)
+        {
+            thread_resume( port );
+            if (kept) (*kept)++;
+            if (said++ < 16)
+                dprintf( 2, "[wow-reap] teb=%p of exited peb=%p kept: pc=0x%llx (%s) is host code that may hold a lock\n",
+                         (void *)teb, dead_peb, (unsigned long long)pc,
+                         dladdr( (const void *)(uintptr_t)pc, &di ) && di.dli_fname ? di.dli_fname : "?" );
+            continue;
+        }
+        kr = thread_terminate( port );
+        /* a refused terminate leaves the thread suspended: it never runs again, and
+         * ios_thread_registry_range_busy no longer counts it, so the window can go too */
+        ended++;
+        if (said++ < 16)
+            dprintf( 2, "[wow-reap] teb=%p of exited peb=%p in %s (pc=0x%llx): %s (kr=%d)\n", (void *)teb, dead_peb, where,
+                     (unsigned long long)pc, kr == KERN_SUCCESS ? "ended" : "parked, suspended for good", (int)kr );
+    }
+    return ended;
+}
+
+/* [redeliv] guest RIP, env.MADEIRA_FAULT_GUARD_GUEST_RIP = 1 (opt-in; contributed by le0-VV).
+ *
+ * FEX shares ONE host thunk (`hlt #0`) for every guest instruction it cannot run: the Mach exception it raises there has
+ * the same host pc and the same fault address for each of them, so a program that recovers from a long run of invalid
+ * instructions (its own handler steps over each one) looks like a single stationary fault to the redelivery guard below
+ * and is ended at 2000 deliveries although it advances through the code. With the switch:
+ *   - the redelivery guard also keys such a delivery on the guest RIP FEX saved in its CpuStateFrame (read through the
+ *     checked reader; a native fault, a pc that is not the thunk or an unreadable frame keeps the key it always had), so a
+ *     new guest instruction starts a new run; a stationary guest fault still reaches the 2000 limit;
+ *   - the page-fault loop breaker (the [fault-stuck] one) counts memory faults only: an instruction trap carries its
+ *     opcode, not an address, and no page is stuck.
+ * Unset: neither runs. Read once. */
+static int ios_fault_guard_guest = -1;
+
+static int ios_fault_guard_guest_on( void )
+{
+    int v = __atomic_load_n( &ios_fault_guard_guest, __ATOMIC_RELAXED );
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_FAULT_GUARD_GUEST_RIP" );   /* env.MADEIRA_FAULT_GUARD_GUEST_RIP = 1 */
+        v = (e && e[0] && e[0] != '0') ? 1 : 0;
+        __atomic_store_n( &ios_fault_guard_guest, v, __ATOMIC_RELAXED );
+    }
+    return v;
+}
+
+/* The guest RIP FEX saved for the `hlt #0` it raises its SIGILL with, or 0 when this is anything else: the pc must be generated code,
+ * x28 a plausible CpuStateFrame, the instruction at pc `hlt #0` and the saved RIP readable. Every read is checked. */
+static uint64_t ios_fault_guest_rip( const arm_thread_state64_t *state, uint64_t pc )
+{
+    uint64_t frame = state->__x[28], rip = 0;
+    uint32_t insn = 0;
+
+    if (!ios_fault_pc_is_jit( pc ) || frame < 0x100000 || frame >= 0x800000000000ULL ||
+        !ios_fault_read( pc, &insn, sizeof(insn) ) || insn != 0xd4400000 ||
+        !ios_fault_read( frame + 0x18, &rip, sizeof(rip) )) return 0;
+    return rip;
+}
+
+/* [emulate-mrs] (Zomboid native Java, build 185). Based on Wine's own ill_handler in dlls/ntdll/unix/signal_arm64.c
+ * (Wine 11.22: "emulate mrs xN, CurrentEL"), which the task names as Wine MR 7009 by Billy Laws (LGPL-2.1-or-later);
+ * that MR could not be read from here (WineHQ GitLab refused automated access), so the CurrentEL part follows the
+ * Wine 11.22 code and the ID-register part is Madeira's. An ARM64 Windows program (the ARM64 java.exe) reads system
+ * registers that EL0 may not read on iOS: `mrs xN, CurrentEL`, then `mrs xN, ID_AA64ISAR0_EL1`. Both trap
+ * (EXC_BAD_INSTRUCTION / SIGILL). Here: CurrentEL reads 0; the ID_AA64* (and the AArch32 ID block, op1=0 CRn=0
+ * CRm=1..7) read the values built from this device's hw.optional sysctls (features the CPU has, nothing more;
+ * fields we do not fill are 0 = not implemented; SVE/SME/PAuth/RNDR/MTE stay 0); the result register is written
+ * (xzr ignored) and pc moves on by 4. MIDR/MPIDR (CRm=0) are not emulated. Off by default since build 202 (Project Zomboid only): env.MADEIRA_EMULATE_MRS = 1 turns it on, 0 / unset: off.
+ * The first 8 emulated reads are logged. */
+static int ios_mrs_feat( const char *name )
+{
+    int v = 0; size_t n = sizeof(v);
+    if (sysctlbyname( name, &v, &n, NULL, 0 ) != 0) return 0;
+    return v != 0;
+}
+
+static void ios_mrs_id_values( uint64_t id[8][8] )
+{
+    uint64_t isar0 = 0, isar1 = 0, pfr0 = 0;
+#define F(n) ios_mrs_feat( "hw.optional.arm." n )
+    /* ID_AA64ISAR0_EL1 */
+    if (F("FEAT_PMULL")) isar0 |= 2ull << 4; else if (F("FEAT_AES")) isar0 |= 1ull << 4;
+    if (F("FEAT_SHA1")) isar0 |= 1ull << 8;
+    if (F("FEAT_SHA512")) isar0 |= 2ull << 12; else if (F("FEAT_SHA256")) isar0 |= 1ull << 12;
+    if (F("FEAT_CRC32") || ios_mrs_feat( "hw.optional.armv8_crc32" )) isar0 |= 1ull << 16;
+    if (F("FEAT_LSE") || ios_mrs_feat( "hw.optional.armv8_1_atomics" )) isar0 |= 2ull << 20;
+    if (F("FEAT_RDM")) isar0 |= 1ull << 28;
+    if (F("FEAT_SHA3")) isar0 |= 1ull << 32;
+    if (F("FEAT_DotProd")) isar0 |= 1ull << 44;
+    if (F("FEAT_FHM")) isar0 |= 1ull << 48;
+    if (F("FEAT_FlagM2")) isar0 |= 2ull << 52; else if (F("FEAT_FlagM")) isar0 |= 1ull << 52;
+    /* ID_AA64ISAR1_EL1 */
+    if (F("FEAT_DPB2")) isar1 |= 2ull << 0; else if (F("FEAT_DPB")) isar1 |= 1ull << 0;
+    if (F("FEAT_JSCVT")) isar1 |= 1ull << 12;
+    if (F("FEAT_FCMA")) isar1 |= 1ull << 16;
+    if (F("FEAT_LRCPC2")) isar1 |= 2ull << 20; else if (F("FEAT_LRCPC")) isar1 |= 1ull << 20;
+    if (F("FEAT_FRINTTS")) isar1 |= 1ull << 32;
+    if (F("FEAT_SB")) isar1 |= 1ull << 36;
+    if (F("FEAT_BF16")) isar1 |= 1ull << 44;
+    if (F("FEAT_I8MM")) isar1 |= 1ull << 52;
+    /* ID_AA64PFR0_EL1: EL0 and EL1 AArch64 only; FP and AdvSIMD implemented (1 = with half precision) */
+    pfr0 = 1ull << 0 | 1ull << 4;
+    if (F("FEAT_FP16")) pfr0 |= 1ull << 16 | 1ull << 20;
+    if (F("FEAT_DIT")) pfr0 |= 1ull << 48;
+    if (F("FEAT_CSV2")) pfr0 |= 1ull << 56;
+    if (F("FEAT_CSV3")) pfr0 |= 1ull << 60;
+#undef F
+    memset( id, 0, 8 * 8 * sizeof(uint64_t) );
+    id[4][0] = pfr0;     /* ID_AA64PFR0_EL1  (CRm 4, op2 0) */
+    id[6][0] = isar0;    /* ID_AA64ISAR0_EL1 (CRm 6, op2 0) */
+    id[6][1] = isar1;    /* ID_AA64ISAR1_EL1 (CRm 6, op2 1) */
+    /* everything else (MMFR*, ISAR2, PFR1, ZFR0, SMFR0, DFR*, the AArch32 block) reads 0 */
+}
+
+static int ios_emulate_mrs( arm_thread_state64_t *ss )
+{
+    static int mode = -1;            /* -1 unread, 0 off, 1 on */
+    static int ready;
+    static uint64_t id[8][8];
+    static int logged;
+    uint64_t pc = (uint64_t)__darwin_arm_thread_state64_get_pc( *ss );
+    uint32_t insn = 0;
+    vm_size_t got = sizeof(insn);
+    uint64_t val;
+    unsigned int rt, crm, op2;
+
+    if (mode < 0)
+    {
+        const char *e = getenv( "MADEIRA_EMULATE_MRS" );
+        mode = (e && e[0] == '1' && !e[1]);   /* batch 3 (202): opt-in, off by default; env.MADEIRA_EMULATE_MRS = 1 turns it on */
+    }
+    if (!mode || (pc & 3)) return 0;
+    if (vm_read_overwrite( mach_task_self(), (vm_address_t)pc, sizeof(insn), (vm_address_t)&insn, &got ) != KERN_SUCCESS
+        || got != sizeof(insn)) return 0;
+    rt = insn & 0x1f;
+    if ((insn & ~0x1fu) == 0xd5384240)                       /* mrs xN, CurrentEL (as in Wine's ill_handler) */
+        val = 0;
+    else if ((insn & 0xfffff000u) == 0xd5380000 && (crm = (insn >> 8) & 0xf) >= 1 && crm <= 7)
+    {                                                        /* mrs xN, op0=3 op1=0 CRn=0 CRm=1..7: the ID register block */
+        op2 = (insn >> 5) & 7;
+        if (!ready) { ios_mrs_id_values( id ); ready = 1; }
+        val = id[crm][op2];
+    }
+    else return 0;
+    if (rt < 29) ss->__x[rt] = val;                          /* x0..x28 */
+    else if (rt == 29) __darwin_arm_thread_state64_set_fp( *ss, (void *)(uintptr_t)val );       /* fp */
+    else if (rt == 30) __darwin_arm_thread_state64_set_lr_fptr( *ss, (void *)(uintptr_t)val );  /* lr */
+    /* rt == 31: xzr, the write is dropped */
+    __darwin_arm_thread_state64_set_pc_fptr( *ss, (void *)(uintptr_t)(pc + 4) );
+    if (logged < 8)
+    {
+        logged++;
+        dprintf( 2, "[emulate-mrs] pc=0x%llx insn=0x%08x x%u = 0x%llx (env.MADEIRA_EMULATE_MRS = 1 is on; 0 or no line turns this off)\n",
+                 (unsigned long long)pc, insn, rt, (unsigned long long)val );
+    }
+    return 1;
+}
+
+extern int ios_recovery_log_sampling;   /* loader_ios.c: set by __wine_main from MADEIRA_RECOVERY_LOG_SAMPLE before any guest thread runs */
+
+/* [ill-log], log only: with env.MADEIRA_RECOVERY_LOG_SAMPLE = 1 the "ILL at pc" report of ill_handler below is kept for the
+ * first 8 SIGILLs at FEX's shared `hlt #0` thunk and every 1024th after that (a note at the 9th and then every 1024th);
+ * any other SIGILL, and every SIGILL with the switch unset, is reported in full. */
+static int ios_ill_diag_admit( const arm_thread_state64_t *state, uint64_t pc )
+{
+    static unsigned long long seen;
+    unsigned long long n;
+
+    if (!__atomic_load_n( &ios_recovery_log_sampling, __ATOMIC_RELAXED ) ||
+        !ios_fault_guest_rip( state, pc )) return 1;
+    n = __atomic_add_fetch( &seen, 1, __ATOMIC_RELAXED );
+    if (n == 9 || !(n % 1024))
+        dprintf( 2, "[ill-log] shared JIT instruction traps=%llu; keeping first 8 and every 1024th diagnostic bundle\n", n );
+    return n <= 8 || !(n % 1024);
+}
+
+/* [fault-progress], env.MADEIRA_FAULT_LOOP_GUEST_PROGRESS = 1 (opt-in; contributed by mckenna654).
+ *
+ * FEX uses ONE host trap stub for many distinct guest breakpoints (int3): every such Mach breakpoint has the same host pc,
+ * so the page-fault loop breaker below ("[fault-stuck] BREAKING LOOP": 50 faults at one page and pc divert the thread to
+ * abort_thread) sees one stationary fault in a program that steps through hundreds of breakpoints of its own (a loader that
+ * walks 96+ distinct guest RIPs this way lost its main thread). With the switch a Mach breakpoint trap that comes from a
+ * VERIFIED registered FEX frame (x28 is the frame the thread's CPU area registered, the saved guest RIP is non-zero) belongs
+ * to a run keyed by (thread, frame, guest RIP): when that key differs from the previous verified trap's, the breaker's run
+ * restarts and nothing is diverted; only the same guest RIP again, on the same thread, counts. A native fault, an
+ * unregistered or mismatched frame, any other exception type and an access violation (the NULL page included) end exactly
+ * as before. Unset: the helper is not called. */
+struct ios_fault_progress
+{
+    uintptr_t thread;
+    uint64_t frame, rip;
+};
+
+static int ios_fault_loop_guest_progress_on( void )
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char *s = getenv( "MADEIRA_FAULT_LOOP_GUEST_PROGRESS" );   /* env.MADEIRA_FAULT_LOOP_GUEST_PROGRESS = 1 */
+        cached = (s && s[0] == '1' && !s[1]) ? 1 : 0;
+    }
+    return cached;
+}
+
+/* 1 when the breaker's run must restart because this verified breakpoint trap is not the previous one again; *previous gets the guest RIP of
+ * the verified trap before it (0 when that was another thread's or none). The caller (the one Mach exception thread) serializes the calls. */
+static int ios_fault_loop_guest_progress( struct ios_fault_progress *last, uintptr_t thread, unsigned exception,
+                                          uintptr_t frame, uintptr_t x28, uint64_t guest_rip, uint64_t *previous )
+{
+    uint64_t verified = (exception == EXC_BREAKPOINT && frame && frame == x28 && guest_rip) ? frame : 0;
+    int restart;
+
+    *previous = last->thread == thread && last->frame == verified ? last->rip : 0;
+    if (!verified)
+    {
+        *last = (struct ios_fault_progress){ 0 };
+        return 0;
+    }
+    restart = last->thread != thread || last->frame != verified || last->rip != guest_rip;
+    *last = (struct ios_fault_progress){ .thread = thread, .frame = verified, .rip = guest_rip };
+    return restart;
 }
 
 /* The [fault-stuck] loop breaker in ios_mach_exception_thread keeps its state per thread, in
@@ -2274,10 +3444,19 @@ static inline void ios_note_guest_delivery( uint64_t thread )
  * Returns 1 (written), -1 (refused: a page of the store has no alias) or 0
  * (not a crossing store this helper decodes; the per-encoding cases run).
  * ml1292: also called by the thread sampler (server_ios.c) to complete a store
- * the kernel keeps faulting on, with the thread suspended. */
+ * the kernel keeps faulting on, with the thread suspended.
+ *
+ * When it refuses because a page of the store still has FEX's write
+ * protection (it holds translated code), *blocked (if given) names that page,
+ * so the caller can hand FEX that page's fault. The host reports the store's
+ * first byte as the fault address, so without this FEX only ever sees the
+ * first page, which is already writable: it "handles" the fault, the store
+ * retries, and the thread loops on it forever. Slay the Spire 2 sat on its
+ * first frame that way (2.1 million retries of one STUR at ...fffc) with
+ * env.MADEIRA_SMC_HOT_PAGE = 0, where no page ever stops being protected. */
 int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
                                      const arm_neon_state64_t *neon,
-                                     uintptr_t rx, uintptr_t rw, size_t sz )
+                                     uintptr_t rx, uintptr_t rw, size_t sz, uintptr_t *blocked )
 {
     extern uintptr_t ios_jit_anon_alias_lookup( uintptr_t fault_addr );
     extern void ios_jit_anon_alias_note_write( unsigned long long );
@@ -2336,6 +3515,7 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
     }
     else return 0;
 
+    if (blocked) *blocked = 0;
     if (ea > UINTPTR_MAX - (bytes - 1)) return -1;
     if (((ea ^ (ea + bytes - 1)) & ~(uint64_t)0x3fff) == 0) return 0;   /* within one page */
     if (v && !neon) return 0;
@@ -2358,11 +3538,24 @@ int ios_store_split_crossing( uint32_t insn, arm_thread_state64_t *st,
         unsigned len = bytes - done;
         a = ea + done;
         if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
-        part_rw[parts] = (rx && rw && len <= sz && a >= rx && a - rx <= sz - len)
+        part_rw[parts] = (rx && rw && len <= sz && a >= rx && a - rx <= sz - len && ios_jit_rx_in_pool( (uintptr_t)a ) &&
+                           ios_jit_rx_in_pool( (uintptr_t)(a + len - 1) ))   /* pool-pair-below: not a hole */
                          ? rw + (a - rx) : ios_write_alias( (uintptr_t)a );
-        if (part_rw[parts] && (ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1 ||
-            (honor_guest_prot && (ios_alias_write_is_trapped( a ) || ios_alias_write_is_trapped( a + len - 1 )))))
+        if (part_rw[parts] && ios_write_alias( a + len - 1 ) != part_rw[parts] + len - 1)
             return -1;
+        if (part_rw[parts] && honor_guest_prot)
+        {
+            /* A part is at most 32 bytes, so its two ends cover every 4 KB
+             * protection page it touches. Name the protected one. */
+            uintptr_t trap = ios_alias_write_is_trapped( a ) ? (uintptr_t)a
+                           : ios_alias_write_is_trapped( a + len - 1 ) ? (uintptr_t)(a + len - 1) & ~(uintptr_t)0xfff
+                           : 0;
+            if (trap)
+            {
+                if (blocked) *blocked = trap;
+                return -1;
+            }
+        }
         if (!part_rw[parts])
         {
             /* A page with no alias that is plain writable memory (the aliased page is
@@ -2429,6 +3622,8 @@ static uint8_t exc_peek8( uint64_t addr )
     return v;
 }
 
+static struct ios_fault_progress ios_fault_progress_last;
+
 static void *ios_mach_exception_thread( void *arg )
 {
     mach_port_t port = (mach_port_t)(uintptr_t)arg;
@@ -2446,6 +3641,8 @@ static void *ios_mach_exception_thread( void *arg )
     pthread_set_qos_class_self_np( QOS_CLASS_USER_INTERACTIVE, 0 );
 
     ios_exc_thread_alive = 1;
+    ios_jit_dump_remove_stale();
+    ios_fgr_resolve();   /* MADEIRA_FAULT_GUARD_RATE */
 
     for (;;)
     {
@@ -2919,6 +4116,22 @@ static void *ios_mach_exception_thread( void *arg )
                                         c_ok ? "" : "<unreadable>", caller,
                                         NtCurrentTeb() ? (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueProcess : 0,
                                         NtCurrentTeb() ? (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread : 0);
+                                /* BeamNG.drive (2026-11-01): the same int3 is PartitionAlloc's
+                                 * deliberate stop when its pool reservation was refused, which
+                                 * the [jumbo#] lines above show. Name that cause here so a
+                                 * new Chromium game is diagnosed from one log. */
+                                {
+                                    extern unsigned ios_jumbo_fail_count(void);
+                                    unsigned jf = ios_jumbo_fail_count();
+                                    if (jf)
+                                        dprintf(STDERR_FILENO,
+                                                "[brp-contain] likely cause: %u large (>= 1 GB) reservation(s) failed "
+                                                "earlier in this session (see the [jumbo#] lines). Chromium's "
+                                                "PartitionAlloc stops on this int3 when its 32 GB pool is refused. "
+                                                "A program that runs Chromium in its own process needs "
+                                                "env.MADEIRA_SC_PA_POOLS = 2 and env.MADEIRA_CEF_PA_EXES = <its exe>\n",
+                                                jf);
+                                }
                             }
                         }
                     }
@@ -2941,9 +4154,20 @@ static void *ios_mach_exception_thread( void *arg )
         mach_msg_type_number_t neon_count = ARM_NEON_STATE64_COUNT;
         int have_neon = (thread_get_state(thread, ARM_NEON_STATE64,
                                           (thread_state_t)&neon_state, &neon_count) == KERN_SUCCESS);
-        if (kr == KERN_SUCCESS)
+        extern int ios_swap_late_fault( uintptr_t addr, int protection );
+        if (req->exception == EXC_BAD_ACCESS &&
+            ios_swap_late_fault( (uintptr_t)req->code[1], req->code[0] == KERN_PROTECTION_FAILURE ))
+        {
+            /* swap-late (virtual_ios.c): a store into a block on its way to the swap file. The move was
+             * called off; retry the store. Before everything else, because the handlers below would take
+             * the read-only page for a guest protection, or store to it from this thread. */
+            handled = 1;
+            if (kr == KERN_SUCCESS) thread_set_state( thread, ARM_THREAD_STATE64, (thread_state_t)&state, count );
+        }
+        else if (kr == KERN_SUCCESS)
         {
             uintptr_t fault_addr = (uintptr_t)req->code[1];
+            ios_force_write_av = 0;   /* [lse-fex] never carried over from an earlier message */
 #ifdef WINE_IOS
             /* ml939: THE SUB-FLOOR SERVICE BELONGS HERE, NOT IN segv_handler.
              *
@@ -3154,7 +4378,8 @@ static void *ios_mach_exception_thread( void *arg )
                     /* madeira-bcd pool-low: region C is pool code too (nothing there
                      * is an image, so this branch does nothing for it -- as for the
                      * tail -- instead of trying an image translation) */
-                    if ((fault_pc >= jit_rx && fault_pc < jit_rx + jit_sz) ||
+                    (void)jit_rx; (void)jit_sz;
+                    if (ios_jit_rx_in_pool( (uintptr_t)fault_pc ) ||
                         ios_jit_low_contains( (uintptr_t)fault_pc ))
                     {
                         /* Exec fault IN JIT pool — only fixable if in .text (x18 issue) */
@@ -3414,7 +4639,7 @@ static void *ios_mach_exception_thread( void *arg )
                             ios_x18_decline_reports++;
                             for (k = -16; k <= 4 && n < (int)sizeof(buf) - 16; k++)
                                 n += snprintf( buf + n, sizeof(buf) - n, "%s%08x",
-                                               k ? " " : " [", w[k] ) + (k ? 0 : 0);
+                                               k ? " " : " [", ios_er_rd32( (uintptr_t)(w + k) ) ) + (k ? 0 : 0);   /* ml-erE191 */
                             snprintf( buf + n, sizeof(buf) - n, "]" );
                             ERR( "[x18-decline] #%d pc=%p fault_addr=0x%lx insn=%08x rn=%d "
                                  "xRn=0x%llx (rn_val==fault_addr? %d) x18=0 teb=%p\n",
@@ -3469,6 +4694,17 @@ static void *ios_mach_exception_thread( void *arg )
                             *(uint16_t *)ea = (rt == 31) ? 0 : (uint16_t)state.__x[rt];
                             emulated = 1; break;
                         default: break;
+                        }
+
+                        /* LDRSW/LDRSB/LDRSH, unsigned offset (ios_x18_signed_load; MADEIRA_X18_SIGNED_LOAD). */
+                        if (!emulated)
+                        {
+                            uint64_t sv;
+                            if (ios_x18_signed_load( insn, ea, &sv ))
+                            {
+                                if (rt != 31) state.__x[rt] = sv;
+                                emulated = 1;
+                            }
                         }
 
                         /* LDP/STP Xt,Xt2,[x18,#imm] signed-offset (no writeback) */
@@ -3612,6 +4848,86 @@ static void *ios_mach_exception_thread( void *arg )
                 }
             }
 
+            /* 3.4. [il2cpp-gc-vtable]: GC-marked vtable pointer (klass | 1) recovery at DispatcherLoopTop.
+             *
+             * In IL2CPP runtimes Boehm GC's stop-the-world mark pass temporarily sets bit 0 of
+             * Il2CppObject::klass (e.g. 0x7c737be990 -> 0x7c737be991). Because
+             * MADEIRA_REAL_SUSPEND is off by default on iOS, a mutator thread can execute
+             *   mov rax, [rcx]          ; loads RAX = klass | 1
+             *   mov rdx, [rax + 0x210]  ; 1-byte misaligned read -> (slot1 >> 8) | (slot2 << 56)
+             *   call [rax + 0x208]      ; 1-byte misaligned read -> (slot0 >> 8) | (slot1 << 56)
+             * while bit 0 is set. The shifted read places the low byte of slot1 (MethodInfo*) into
+             * the top byte of RipReg (x12), which immediately faults 4 instructions into
+             * DispatcherLoopTop at `ldr x10, [x10, x11, lsl #3]` (0xf86b794a) after
+             * `lsr x11, x12, #18` (0xd352fd8b). Verify that an odd pointer register's aligned table
+             * produces the exact misaligned 8-byte pattern in x12, restore the aligned call target
+             * (and RDX MethodInfo* if it came from the adjacent slot), and resume at fault_pc.
+             * Without the repair the fault ends the process. env.MADEIRA_ODD_VTABLE_REPAIR = 0
+             * leaves the fault alone, as before. */
+            static int odd_vtable_repair = -1;
+            if (odd_vtable_repair < 0)
+            {
+                const char *e = getenv( "MADEIRA_ODD_VTABLE_REPAIR" );
+                odd_vtable_repair = !(e && e[0] == '0');
+            }
+            if (!handled && odd_vtable_repair && state.__x[12] >= 0x0000800000000000ULL)
+            {
+                uint64_t fault_pc = (uint64_t)__darwin_arm_thread_state64_get_pc(state);
+                uint32_t insn = 0, prev_insn = 0;
+                if (fault_pc >= 0x100000000ULL &&
+                    ios_fault_read_insn( fault_pc, &insn ) && insn == 0xf86b794aU &&
+                    ios_fault_read_insn( fault_pc - 4, &prev_insn ) && prev_insn == 0xd352fd8bU)
+                {
+                    static const int cand_regs[] = { 8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 13, 14, 15, 16, 17 };
+                    uint64_t bad_rip = state.__x[12];
+                    unsigned ci;
+                    for (ci = 0; ci < sizeof(cand_regs) / sizeof(cand_regs[0]) && !handled; ci++)
+                    {
+                        int r = cand_regs[ci];
+                        uint64_t rval = state.__x[r];
+                        uint64_t clean_base = rval & ~7ULL;
+                        uint64_t tbl[129];
+                        mach_vm_size_t got = 0;
+                        unsigned idx;
+
+                        if ((rval & 7ULL) != 1ULL || clean_base < 0x10000ULL || clean_base >= 0x0000800000000000ULL)
+                            continue;
+                        if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)clean_base, sizeof(tbl),
+                                                    (mach_vm_address_t)&tbl[0], &got ) != KERN_SUCCESS || got < 16)
+                            continue;
+                        for (idx = 0; (idx + 1) * 8 < got; idx++)
+                        {
+                            uint64_t s0 = tbl[idx], s1 = tbl[idx + 1];
+                            if (((s0 >> 8) | (s1 << 56)) == bad_rip &&
+                                s0 >= 0x10000ULL && s0 < 0x0000800000000000ULL)
+                            {
+                                static volatile int gc_vt_fixes;
+                                int fn = __sync_add_and_fetch( &gc_vt_fixes, 1 );
+                                state.__x[r] = clean_base;
+                                if ((idx + 2) * 8 <= got &&
+                                    ((s1 >> 8) | (tbl[idx + 2] << 56)) == state.__x[1])
+                                    state.__x[1] = s1;
+                                if (state.__x[6] == bad_rip) state.__x[6] = s0;
+                                state.__x[12] = s0;
+                                state.__x[11] = s0 >> 18;
+                                if (state.__x[28] >= 0x100000ULL && state.__x[28] < 0x0000800000000000ULL)
+                                    mach_vm_write( mach_task_self(), (mach_vm_address_t)(state.__x[28] + 0x18),
+                                                   (vm_offset_t)(uintptr_t)&s0, sizeof(s0) );
+                                if (fn <= 16 || (fn % 256) == 0)
+                                    dprintf( STDERR_FILENO,
+                                             "[il2cpp-gc-vtable] #%d repaired odd vtable x%d=0x%llx+0x%x "
+                                             "bad_rip=0x%llx -> 0x%llx (rdx=0x%llx)\n",
+                                             fn, r, (unsigned long long)rval, idx * 8,
+                                             (unsigned long long)bad_rip, (unsigned long long)s0,
+                                             (unsigned long long)state.__x[1] );
+                                handled = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             /* 3.5. FEX unaligned LDAR/LDAPR/STLR backpatch.
              *
              * x86 has TSO ordering. FEX's MemoryOps lowers x86 TSO loads/stores
@@ -3638,7 +4954,7 @@ static void *ios_mach_exception_thread( void *arg )
 
                 /* madeira-bcd pool-low: FEX code in region C is backpatched the same
                  * way; its alias is at the same distance, so rw + (pc - rx) holds. */
-                if (rx && rw && sz && ((fault_pc >= rx && fault_pc < rx + sz) ||
+                if (rx && rw && sz && (ios_jit_rx_in_pool( (uintptr_t)fault_pc ) ||
                                        ios_jit_low_contains( (uintptr_t)fault_pc )))
                 {
                     uintptr_t rw_pc = rw + (fault_pc - rx);
@@ -3770,7 +5086,7 @@ static void *ios_mach_exception_thread( void *arg )
                                 __darwin_arm_thread_state64_set_pc_fptr(state, (void *)(uintptr_t)(fault_pc - 4));
                             if (n <= 16 || (n % 256) == 0)
                                 dprintf(STDERR_FILENO,
-                                        "[mach_exc] UNALIGNED-REPATCHED madeira-bcd #%d pc=0x%llx insn=0x%08x addr=0x%llx "
+                                        "[mach_exc] UNALIGNED-REPATCHED madeira-cmp #%d pc=0x%llx insn=0x%08x addr=0x%llx "
                                         "-- rewritten by a concurrent fault, re-run%s\n",
                                         n, (unsigned long long)fault_pc, insn, (unsigned long long)fault_addr,
                                         resume < 0 ? " from the barrier" : "");
@@ -4040,7 +5356,65 @@ static void *ios_mach_exception_thread( void *arg )
                             default: nv = (cur < opnd) ? cur : opnd; break;      /* LDUMIN */
                             }
                             nv &= szmask;
-                            if (mach_vm_write( mach_task_self(), addr, (vm_offset_t)(uintptr_t)&nv,
+                            ios_force_write_av = 0;
+                            /* [lse-fex] A misaligned atomic that really changes bytes in a page FEX holds
+                             * translations of (logically write-protected: the host alias stays writable, so
+                             * mach_vm_write below would land behind FEX's back): hand FEX a WRITE access
+                             * violation at the target first, as the protected-store paths do. FEX
+                             * invalidates the page and restores write, the instruction is retried, faults
+                             * alignment again, and the write then lands with nothing stale left. The
+                             * Escapists 2: Mono's call patch changed bytes (old=0x3b new=0xef), FEX kept
+                             * the old translation, and the same patch then ran millions of times.
+                             * env.MADEIRA_LSE_FEX = 0 turns it off (read once at server start). */
+                            if (ios_lse_fex_on)
+                            {
+                                const uintptr_t head = (uintptr_t)addr, tail = (uintptr_t)addr + nbytes - 1;
+                                const int head_t = ios_alias_write_is_trapped( head );
+                                const int trapped = head_t || ios_alias_write_is_trapped( tail );
+                                const int same = (nv == cur);
+                                /* Cap: the same target forced more than 8 times in a row means FEX is not
+                                 * unprotecting it (a page it does not own); then write as before instead of
+                                 * risking the redelivery terminal. */
+                                static uintptr_t lse_fex_last;
+                                static unsigned lse_fex_repeat;
+                                /* [lse-fex-stats] one line at each power of two of the swaps seen: how many
+                                 * hit FEX-protected pages, split by changing / same-value. */
+                                static unsigned long st_total, st_chg_t, st_same_t, st_chg_u, st_same_u, st_forced;
+                                static unsigned retry_logs, force_logs;
+                                st_total++;
+                                if (trapped) { if (same) st_same_t++; else st_chg_t++; }
+                                else { if (same) st_same_u++; else st_chg_u++; }
+                                if (!(st_total & (st_total - 1)))
+                                    dprintf( STDERR_FILENO, "[lse-fex-stats] swaps=%lu changing-on-protected=%lu same-value-on-protected=%lu "
+                                             "changing-unprotected=%lu same-value-unprotected=%lu forced-to-FEX=%lu (same-value forwarding %s)\n",
+                                             st_total, st_chg_t, st_same_t, st_chg_u, st_same_u, st_forced,
+                                             ios_lse_fex_same_on ? "ON" : "off" );
+                                const int want = trapped && (!same || ios_lse_fex_same_on);
+                                /* The cap state moves only for swaps that would be forced, so traffic at other
+                                 * addresses cannot reset it; a page FEX has unprotected clears it. */
+                                if (!trapped && lse_fex_last == addr) lse_fex_repeat = 0;
+                                if (want && lse_fex_last == addr && lse_fex_repeat > 0 && retry_logs++ < 32)
+                                    dprintf( STDERR_FILENO, "[lse-fex] retry addr=0x%llx after %u forced: protected-now=%d same=%d\n",
+                                             (unsigned long long)addr, lse_fex_repeat, trapped, same );
+                                if (want && lse_fex_last != addr) { lse_fex_last = addr; lse_fex_repeat = 0; }
+                                if (want && lse_fex_repeat++ < 8)
+                                {
+                                    st_forced++;
+                                    if (force_logs++ < 64)
+                                        dprintf( STDERR_FILENO, "[lse-fex] #%u insn=0x%08x size=%u addr=0x%llx same=%d: page is "
+                                                 "write-protected by FEX, dispatching a write fault to FEX before the write "
+                                                 "(MADEIRA_LSE_FEX=0 turns it off)\n",
+                                                 force_logs, insn, nbytes, (unsigned long long)addr, same );
+                                    fault_addr = head_t ? head : tail;
+                                    ios_force_write_av = 1;
+                                    goto dispatch_guest_fault;
+                                }
+                            }
+                            /* [swp-noop] The memory already holds the value: the atomic changes nothing, so
+                             * it is complete as a read (Mono rewrites the same call target millions of
+                             * times). Same switch as the ml626 path: env.MADEIRA_SWP_NOOP = 0 turns it off. */
+                            if (!(ios_swp_noop_on > 0 && nv == cur) &&
+                                mach_vm_write( mach_task_self(), addr, (vm_offset_t)(uintptr_t)&nv,
                                                nbytes ) != KERN_SUCCESS)
                                 goto skip_unaligned_backpatch;  /* write failed: honest AV path */
                             if (Rt != 31) state.__x[Rt] = cur;
@@ -4051,7 +5425,7 @@ static void *ios_mach_exception_thread( void *arg )
                                 int n = __sync_add_and_fetch(&lse_count, 1);
                                 if (n <= 8 || (n % 256) == 0)
                                     dprintf(STDERR_FILENO,
-                                            "[mach_exc] UNALIGNED-LSE madeira-bcd #%d %s pc=0x%llx addr=0x%llx "
+                                            "[mach_exc] UNALIGNED-LSE madeira-cmp #%d %s pc=0x%llx addr=0x%llx "
                                             "size=%u old=0x%llx new=0x%llx\n",
                                             n, o3 ? "SWP" : (const char *[]){"LDADD","LDCLR","LDEOR","LDSET",
                                                                               "LDSMAX","LDSMIN","LDUMAX","LDUMIN"}[opc],
@@ -4240,13 +5614,13 @@ static void *ios_mach_exception_thread( void *arg )
                  * the secondary alias table to find the user_VA → RW alias
                  * mapping. */
                 uintptr_t rw_addr = 0;
+                int watch_hit = 0, watch_prot = 0;   /* ml1201 */
                 /* madeira-bcd pool-low: a store into region C (FEX code buffers) is
                  * routed the same way -- its alias is at the pool's distance. in_low
                  * keeps the bounds checks below to C's own extent. */
                 int in_low = rx && rw && sz && ios_jit_low_contains( (uintptr_t)fault_addr );
-                int watch_hit = 0, watch_prot = 0;   /* ml1201 */
                 int in_jit = (rx && rw && sz &&
-                              fault_addr >= rx && fault_addr < rx + sz) || in_low;
+                              ios_jit_rx_in_pool( (uintptr_t)fault_addr )) || in_low;   /* pool-pair-below: not a hole */
                 if (in_jit) {
                     rw_addr = rw + (fault_addr - rx);
                 } else {
@@ -4339,6 +5713,7 @@ static void *ios_mach_exception_thread( void *arg )
                     uint32_t insn; ios_fault_read_insn( (uint64_t)(uintptr_t)fault_pc, &insn );  /* ml982 */
                     int emulated = 0;
                     uintptr_t alias_fault = 0;
+                    int anon_cas_handoff = 0;   /* [anon-cas] MADEIRA_ANON_CAS_FLUSH, see below */
                     /* STP (SIMD&FP, signed offset, 128-bit Q): 10 101 1 1 0 0 0 imm7 Rt2 Rn Rt
                      *   pattern bits 31-22: 10 1011 1000  → top10 = 0x2B8 (= bits 31..22)
                      *   So mask 0xFFC00000 = top10. Match 0x2B8 << 22 = 0xAE000000? Hmm.
@@ -4380,30 +5755,53 @@ static void *ios_mach_exception_thread( void *arg )
                      * 16-byte copies are correct. Rn==31 is SP, never __x[31]. */
                     /* ml1289: a store that crosses a 16 KB page is written per page here;
                      * every other store goes on to its per-encoding case below. */
+                    uintptr_t split_blocked = 0;
                     const int split_r = ios_store_split_crossing( insn, &state, have_neon ? &neon_state : NULL,
-                                                                  rx, rw, sz );
+                                                                  rx, rw, sz, &split_blocked );
                     if (split_r)
                     {
                         if (split_r > 0) emulated = 1;
+                        /* A later page of the store still holds FEX's write
+                         * protection: give FEX that page's fault (it invalidates
+                         * the page and restores write), and the retried store
+                         * then completes here. PC and registers are untouched. */
+                        else if (split_blocked && honor_guest_prot)
+                        {
+                            static unsigned split_blocked_logs;
+                            if (split_blocked_logs++ < 16)
+                                dprintf( STDERR_FILENO, "[split-store] dispatching the protected page 0x%llx "
+                                         "of a crossing store (insn=0x%08x fault=0x%llx)\n",
+                                         (unsigned long long)split_blocked, insn, (unsigned long long)fault_addr );
+                            fault_addr = split_blocked;
+                            goto dispatch_guest_fault;
+                        }
                     }
-                    else if (have_neon && (insn & 0xFE400000) == 0xAC000000)
+                    /* madeira [stp-sd] rev=stp-sd-1 (env MADEIRA_STP_SD_EMUL = 0 turns it off): the same four
+                     * addressing modes for the S (32-bit, opc 00) and D (64-bit, opc 01) pairs. BO3 0.2.180:
+                     * `[store-undecoded] insn=0x6d0427e8` = STP D8, D9, [SP, #64] in ntdll's exit path onto a
+                     * stack page that ml638 keeps physically RX, so the store never completed, the thread was
+                     * aborted ([exc-stack] ... aborting thread) and NtTerminateProcess never finished. */
+                    else if (have_neon && ((insn & 0xFE400000) == 0xAC000000 ||
+                             ((insn & 0x3E400000) == 0x2C000000 && ((insn >> 30) & 3) < 2 && ios_stp_sd_on())))
                     {
                         const int mode = (insn >> 23) & 0x3; /* 0 stnp, 1 post, 2 offset, 3 pre */
+                        const int pw   = 4 << ((insn >> 30) & 3);   /* [stp-sd] 4 = S, 8 = D, 16 = Q */
                         const int rt   = insn & 0x1f;
                         const int rt2  = (insn >> 10) & 0x1f;
                         const int rn   = (insn >> 5) & 0x1f;
                         int64_t imm7   = (int64_t)((insn >> 15) & 0x7f);
                         if (imm7 & 0x40) imm7 -= 0x80;          /* sign-extend 7 bits */
-                        const int64_t off = imm7 * 16;          /* Q registers scale by 16 */
+                        const int64_t off = imm7 * pw;          /* scaled by the register size ([stp-sd]) */
 
                         uint64_t base_old = rn == 31 ? state.__sp : rn == 30 ? state.__lr :
                                             rn == 29 ? state.__fp : state.__x[rn];
                         uintptr_t effective = mode == 1 ? base_old : base_old + off;
                         unsigned char values[32];
-                        memcpy( values, &neon_state.__v[rt], 16 );
-                        memcpy( values + 16, &neon_state.__v[rt2], 16 );
-                        if (fault_addr >= effective && fault_addr - effective < sizeof(values) &&
-                            ios_alias_write( effective, values, sizeof(values), &alias_fault, honor_guest_prot ))
+                        const size_t nval = 2u * (size_t)pw;    /* [stp-sd] bytes stored */
+                        memcpy( values, &neon_state.__v[rt], pw );        /* low pw bytes = St/Dt/Qt */
+                        memcpy( values + pw, &neon_state.__v[rt2], pw );
+                        if (fault_addr >= effective && fault_addr - effective < nval &&
+                            ios_alias_write( effective, values, nval, &alias_fault, honor_guest_prot ))
                         {
                             uint64_t base_new = base_old;
                             int wb = (mode == 1 || mode == 3);
@@ -4421,14 +5819,43 @@ static void *ios_mach_exception_thread( void *arg )
                                 static int stp_n;
                                 if (stp_n < 8)
                                     dprintf(STDERR_FILENO,
-                                        "[stp-emul] ml629 #%d insn=0x%08x mode=%s off=%+lld Rt=q%d Rt2=q%d "
+                                        "[stp-emul] ml629 #%d insn=0x%08x mode=%s off=%+lld Rt=%c%d Rt2=%c%d "
                                         "Rn=%s%d addr=0x%llx rw=0x%llx base 0x%llx -> 0x%llx%s\n",
                                         ++stp_n, insn,
                                         mode == 0 ? "stnp" : mode == 1 ? "post" : mode == 2 ? "offset" : "pre",
-                                        (long long)off, rt, rt2, rn == 31 ? "s" : "x", rn,
+                                        (long long)off, pw == 16 ? 'q' : pw == 8 ? 'd' : 's', rt,
+                                        pw == 16 ? 'q' : pw == 8 ? 'd' : 's', rt2, rn == 31 ? "s" : "x", rn,
                                         (unsigned long long)fault_addr, (unsigned long long)rw_addr,
                                         (unsigned long long)base_old, (unsigned long long)base_new,
                                         wb ? " (writeback)" : " (no writeback)");
+                            }
+                        }
+                        else
+                        {
+                            /* madeira [sigbus-diag] rev=sigbus-diag-1 (env MADEIRA_SIGBUS_DIAG = 0 turns it off).
+                             * LOG ONLY. The Q-pair store was NOT emulated: say why. A store the CPU faulted on whose
+                             * address the registers do not explain (fault outside [effective, effective+32)) or whose
+                             * alias write failed ends in FEX's "Unhandled JIT SIGBUS" with nothing else logged. */
+                            static volatile int sd_n;
+                            static int sd_on = -1;
+                            if (sd_on < 0)
+                            {
+                                const char *e = getenv( "MADEIRA_SIGBUS_DIAG" );
+                                sd_on = !(e && e[0] == '0' && !e[1]);
+                            }
+                            if (sd_on && sd_n < 16)
+                            {
+                                const int in_range = fault_addr >= effective && fault_addr - effective < nval;
+                                dprintf( STDERR_FILENO,
+                                         "[sigbus-diag] rev=sigbus-diag-1 #%d q-pair store NOT emulated insn=0x%08x pc=0x%llx "
+                                         "mode=%d Rn=%s%d base=0x%llx off=%+lld effective=0x%llx fault=0x%llx in_range=%d "
+                                         "alias_write=%s alias_fault=0x%llx honor_guest_prot=%d fault_mod16=%u crosses16K=%d\n",
+                                         ++sd_n, insn, (unsigned long long)fault_pc, mode, rn == 31 ? "s" : "x", rn,
+                                         (unsigned long long)base_old, (long long)off, (unsigned long long)effective,
+                                         (unsigned long long)fault_addr, in_range,
+                                         in_range ? "refused" : "not tried", (unsigned long long)alias_fault,
+                                         (int)honor_guest_prot, (unsigned)(effective & 15),
+                                         (int)(((effective & 0x3fffull) + nval) > 0x4000ull) );
                             }
                         }
                     }
@@ -4545,7 +5972,7 @@ static void *ios_mach_exception_thread( void *arg )
                         emulated = ios_alias_write( fault_addr, &value, sizeof(value), &alias_fault, honor_guest_prot );
                     }
                     /* STR (immediate, post/pre-index, 64-bit): 1111 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0xf8000000 && (insn & 0x800) == 0)
+                    else if ((insn & 0xffe00000) == 0xf8000000 && ((insn >> 10) & 3) != 2)
                     {
                         int rt = insn & 0x1f;
                         uint64_t value = IOS_STORE_SRC(rt);
@@ -4559,11 +5986,11 @@ static void *ios_mach_exception_thread( void *arg )
                             int rn = (insn >> 5) & 0x1f;
                             int imm9 = (insn >> 12) & 0x1ff;
                             if (imm9 & 0x100) imm9 |= ~0x1ff;  // sign-extend 9-bit
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
+                            ios_store_imm9_writeback( &state, rn, imm9 );
                         }
                     }
                     /* STR (immediate, post/pre-index, 32-bit): 1011 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0xb8000000 && (insn & 0x800) == 0)
+                    else if ((insn & 0xffe00000) == 0xb8000000 && ((insn >> 10) & 3) != 2)
                     {
                         int rt = insn & 0x1f;
                         uint32_t value = (uint32_t)IOS_STORE_SRC(rt);
@@ -4574,14 +6001,14 @@ static void *ios_mach_exception_thread( void *arg )
                             int rn = (insn >> 5) & 0x1f;
                             int imm9 = (insn >> 12) & 0x1ff;
                             if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
+                            ios_store_imm9_writeback( &state, rn, imm9 );
                         }
                     }
                     /* STRB (immediate, post/pre-index, 8-bit): 0011 1000 00 0imm9 0[10]1 Rn Rt
                      * Hits when iOS memcpy handles the trailing bytes after the
                      * 8-byte D-store loop completes (660 bytes = 82*8 + 4 bytes
                      * tail; the tail is byte-by-byte). */
-                    else if ((insn & 0xffe00000) == 0x38000000 && (insn & 0x800) == 0)
+                    else if ((insn & 0xffe00000) == 0x38000000 && ((insn >> 10) & 3) != 2)
                     {
                         int rt = insn & 0x1f;
                         uint8_t value = (uint8_t)IOS_STORE_SRC(rt);
@@ -4592,11 +6019,11 @@ static void *ios_mach_exception_thread( void *arg )
                             int rn = (insn >> 5) & 0x1f;
                             int imm9 = (insn >> 12) & 0x1ff;
                             if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
+                            ios_store_imm9_writeback( &state, rn, imm9 );
                         }
                     }
                     /* STRH (immediate, post/pre-index, 16-bit): 0111 1000 00 0imm9 0[10]1 Rn Rt */
-                    else if ((insn & 0xffe00000) == 0x78000000 && (insn & 0x800) == 0)
+                    else if ((insn & 0xffe00000) == 0x78000000 && ((insn >> 10) & 3) != 2)
                     {
                         int rt = insn & 0x1f;
                         uint16_t value = (uint16_t)IOS_STORE_SRC(rt);
@@ -4607,7 +6034,7 @@ static void *ios_mach_exception_thread( void *arg )
                             int rn = (insn >> 5) & 0x1f;
                             int imm9 = (insn >> 12) & 0x1ff;
                             if (imm9 & 0x100) imm9 |= ~0x1ff;
-                            state.__x[rn] = (uint64_t)((int64_t)state.__x[rn] + imm9);
+                            ios_store_imm9_writeback( &state, rn, imm9 );
                         }
                     }
                     /* SIMD/FP STR (immediate, post/pre-index, D-reg = 64-bit):
@@ -4784,9 +6211,12 @@ static void *ios_mach_exception_thread( void *arg )
                                 unsigned len = bytes - done;
                                 a = ea + done;
                                 if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
-                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len)
+                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len && ios_jit_rx_in_pool( (uintptr_t)a ) &&
+                                                  ios_jit_rx_in_pool( (uintptr_t)(a + len - 1) ))   /* pool-pair-below */
                                                  ? rw + (a - rx) : ios_jit_anon_alias_lookup( (uintptr_t)a );
                                 if (!part_rw[parts]) break;
+                                if (honor_guest_prot && ios_er_split_trap_on() &&
+                                    (alias_fault = ios_er_split_part_trapped( a, len ))) break;   /* ml-erE194 */
                                 part_len[parts++] = len;
                                 done += len;
                             }
@@ -4804,7 +6234,9 @@ static void *ios_mach_exception_thread( void *arg )
                                         "[simd-str-reg] ml1276 #%d insn=0x%08x bytes=%u ea=0x%llx fault=0x%llx parts=%u %s\n",
                                         ++simd_reg_n, insn, bytes, (unsigned long long)ea,
                                         (unsigned long long)fault_addr, parts,
-                                        emulated ? "emulated" : "REFUSED: a page of the store has no alias");
+                                        emulated ? "emulated" :
+                                        alias_fault ? "REFUSED: a part is on a write-protected guest page (ml-erE194)" :
+                                        "REFUSED: a page of the store has no alias");
                             }
                         }
                     }
@@ -4872,9 +6304,12 @@ static void *ios_mach_exception_thread( void *arg )
                                 unsigned len = bytes - done;
                                 a = ea + done;
                                 if (len > 0x4000 - (a & 0x3fff)) len = 0x4000 - (unsigned)(a & 0x3fff);
-                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len)
+                                part_rw[parts] = (rx && rw && sz && a >= rx && a - rx <= sz - len && ios_jit_rx_in_pool( (uintptr_t)a ) &&
+                                                  ios_jit_rx_in_pool( (uintptr_t)(a + len - 1) ))   /* pool-pair-below */
                                                  ? rw + (a - rx) : ios_jit_anon_alias_lookup( (uintptr_t)a );
                                 if (!part_rw[parts]) break;
+                                if (honor_guest_prot && ios_er_split_trap_on() &&
+                                    (alias_fault = ios_er_split_part_trapped( a, len ))) break;   /* ml-erE194 */
                                 part_len[parts++] = len;
                                 done += len;
                             }
@@ -4897,7 +6332,9 @@ static void *ios_mach_exception_thread( void *arg )
                                         ++imm_store_n, insn, pair ? "stp" : "simd", bytes,
                                         (unsigned long long)ea, (unsigned long long)fault_addr,
                                         wb ? " (writeback)" : "",
-                                        emulated ? "emulated" : "REFUSED: a page of the store has no alias");
+                                        emulated ? "emulated" :
+                                        alias_fault ? "REFUSED: a part is on a write-protected guest page (ml-erE194)" :
+                                        "REFUSED: a page of the store has no alias");
                             }
                         }
                     }
@@ -4925,8 +6362,9 @@ static void *ios_mach_exception_thread( void *arg )
                         const int rs = (insn >> 16) & 0x1f, rn = (insn >> 5) & 0x1f, rt = insn & 0x1f;
                         const uint64_t mask = size == 3 ? ~0ull : ((1ull << (8u << size)) - 1);
                         const uint64_t ea = rn == 31 ? state.__sp : state.__x[rn];
-                        int ld_rt = -1, k, clobbered = 0;
+                        int ld_rt = -1, k, clobbered = 0, nops = 0, nlogical = 0, rmw = 0;
                         uint64_t delta = 0;   /* what in-place ADD/SUB immediates added to it */
+                        ios_excl_op ops[8];   /* the instructions between, in order (ios_excl_decode_op) */
                         uint32_t prev;
 
                         for (k = 1; k <= 8 && ld_rt < 0 && !clobbered; k++)
@@ -4941,19 +6379,23 @@ static void *ios_mach_exception_thread( void *arg )
                             for (k = k - 2; k >= 1 && !clobbered; k--)  /* the instructions between */
                             {
                                 if (!ios_fault_read_insn( (uint64_t)(uintptr_t)fault_pc - 4u * k, &prev )) { clobbered = 1; break; }
+                                { int j; for (j = 0; j < nops; j++) if (ops[j].rm >= 0 && (int)(prev & 0x1f) == ops[j].rm) clobbered = 1; }   /* an earlier operation's Rm written after it */
+                                if (clobbered) break;
                                 if ((int)(prev & 0x1f) != ld_rt) continue;
                                 if ((prev & 0x7e000000) == 0x34000000          /* CBZ / CBNZ */
                                     || (prev & 0x7e000000) == 0x36000000       /* TBZ / TBNZ */
                                     || (prev & 0xff000010) == 0x54000000)      /* B.cond */
                                     continue;
-                                /* ADD/SUB(S) immediate, Rd == Rn == the loaded register, at the
-                                 * load's width: sf op S 100010 sh imm12 Rn Rd */
-                                if ((prev & 0x1f800000) == 0x11000000 && (int)((prev >> 5) & 0x1f) == ld_rt
-                                    && (prev >> 31) == (size == 3))
+                                /* ADD/SUB(S) immediate (sf op S 100010 sh imm12 Rn Rd) or (an
+                                 * RtlpInterlockedClearBit-shaped LDAXR W11; AND W11, W11, W10;
+                                 * STLXR W12, W11 on a critical-section word in a Mono runtime's
+                                 * RWX memory was refused here until the redelivery guard ended
+                                 * the app) AND/ORR/EOR/BIC/ORN/EON of another register:
+                                 * Rd == Rn == the loaded register, at its width. */
+                                if (nops < 8 && ios_excl_decode_op( prev, ld_rt, size, (const uint64_t *)state.__x, &ops[nops] ))
                                 {
-                                    uint64_t imm = (prev >> 10) & 0xfff;
-                                    if (prev & 0x400000) imm <<= 12;
-                                    delta += (prev & 0x40000000) ? (uint64_t)0 - imm : imm;
+                                    if (ops[nops].kind == IOS_EXCL_ADD) delta += ops[nops].arg; else nlogical++;
+                                    nops++;
                                     continue;
                                 }
                                 clobbered = 1;
@@ -4964,6 +6406,21 @@ static void *ios_mach_exception_thread( void *arg )
                         {
                             const uint64_t expect = (state.__x[ld_rt] - delta) & mask, val = IOS_STORE_SRC(rt) & mask;
                             int ok = 0;
+                            if (nlogical)
+                            {
+                                /* A logical operation lost the loaded value: apply the operations to what
+                                 * the memory holds now, atomically. Only when the stored register is the
+                                 * loaded one (AND W11, W11, W10; STLXR W12, W11): another register's value
+                                 * was computed from the old load and cannot be recomputed. */
+                                if (rt == ld_rt)
+                                {
+                                    uint64_t written = 0;
+                                    ios_excl_rmw( rw_addr, size, ops, nops, mask, &written );
+                                    state.__x[ld_rt] = written;
+                                    ok = 1; rmw = 1;
+                                }
+                            }
+                            else
                             switch (size)
                             {
                             case 0: { uint8_t  e = (uint8_t)expect;  ok = __atomic_compare_exchange_n( (uint8_t  *)rw_addr, &e, (uint8_t)val,  0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ); break; }
@@ -4971,8 +6428,12 @@ static void *ios_mach_exception_thread( void *arg )
                             case 2: { uint32_t e = (uint32_t)expect; ok = __atomic_compare_exchange_n( (uint32_t *)rw_addr, &e, (uint32_t)val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ); break; }
                             default:{ uint64_t e = expect;           ok = __atomic_compare_exchange_n( (uint64_t *)rw_addr, &e, val,           0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST ); break; }
                             }
-                            if (rs != 31) state.__x[rs] = ok ? 0 : 1;
-                            emulated = 1;
+                            if (nlogical && !rmw) emulated = 0;          /* refused: see above */
+                            else
+                            {
+                                if (rs != 31) state.__x[rs] = ok ? 0 : 1;
+                                emulated = 1;
+                            }
                         }
                         {
                             static int excl_n;
@@ -4981,7 +6442,8 @@ static void *ios_mach_exception_thread( void *arg )
                                     "[excl-store] ml1284 #%d insn=0x%08x size=%u ea=0x%llx load-reg=%d delta=%lld%s %s\n",
                                     ++excl_n, insn, 1u << size, (unsigned long long)ea, ld_rt,
                                     (long long)delta, clobbered ? " (overwritten)" : "",
-                                    emulated ? (rs != 31 && state.__x[rs] ? "emulated: value changed, retry" : "emulated")
+                                    emulated ? (rmw ? "emulated: read-modify-write on the current value"
+                                                    : rs != 31 && state.__x[rs] ? "emulated: value changed, retry" : "emulated")
                                              : "REFUSED: no matching LDXR/LDAXR");
                         }
                     }
@@ -5019,17 +6481,44 @@ static void *ios_mach_exception_thread( void *arg )
                         int rt = insn & 0x1f;           /* old value lands here */
                         uint64_t align_mask = (1ULL << size_lg2) - 1;
 
-                        /* An unaligned atomic cannot be emulated atomically. Fall through
-                         * to the discriminator rather than quietly doing something weaker. */
+                        /* An unaligned atomic cannot be emulated with the builtins. Inside
+                         * one 16-byte granule ml2190 runs the hardware SWPAL (LSE2);
+                         * anything else falls through to the discriminator rather than
+                         * quietly doing something weaker. */
                         if (rw_addr & align_mask)
                         {
+                            /* __x holds x0..x28 only: an FP/LR operand is refused */
+                            const int regs_ok = (rs < 29 || rs == 31) && (rt < 29 || rt == 31);
+                            uint64_t in = (rs == 31 || !regs_ok) ? 0 : state.__x[rs];
+                            uint64_t old = 0;
+                            const int lse2 = regs_ok && ios_mach_swp_lse2( rw_addr, size_lg2, in, &old );
+                            const int noop = regs_ok && !lse2 && ios_mach_swp_noop( rw_addr, size_lg2, in, &old );
                             static int swp_unalign_n;
-                            if (swp_unalign_n < 4)
+                            static unsigned swp_noop_n;
+
+                            if (lse2 || noop)
+                            {
+                                if (rt != 31) state.__x[rt] = old;
+                                emulated = 1;
+                            }
+                            if (noop)
+                            {
+                                /* [swp-noop]: millions of these: the first 4, then each power of two from 1024 */
+                                swp_noop_n++;
+                                if (swp_noop_n <= 4 || (swp_noop_n >= 1024 && !(swp_noop_n & (swp_noop_n - 1))))
+                                    dprintf(STDERR_FILENO,
+                                        "[swp-noop] #%u insn=0x%08x size=%d addr=0x%llx: crosses 16 bytes and already holds "
+                                        "the new value 0x%llx; completed as a read (MADEIRA_SWP_NOOP=0 turns it off)\n",
+                                        swp_noop_n, insn, 1 << size_lg2, (unsigned long long)fault_addr,
+                                        (unsigned long long)old);
+                            }
+                            else if (swp_unalign_n < 4)
                                 dprintf(STDERR_FILENO,
-                                    "[swp-emul] ml626 #%d REFUSING unaligned atomic: insn=0x%08x size=%d "
-                                    "addr=0x%llx rw=0x%llx\n",
-                                    ++swp_unalign_n, insn, 1 << size_lg2,
-                                    (unsigned long long)fault_addr, (unsigned long long)rw_addr);
+                                    "[swp-emul] ml626 #%d %s unaligned atomic: insn=0x%08x size=%d "
+                                    "addr=0x%llx rw=0x%llx%s\n",
+                                    ++swp_unalign_n, lse2 ? "LSE2 SWPAL for" : "REFUSING", insn, 1 << size_lg2,
+                                    (unsigned long long)fault_addr, (unsigned long long)rw_addr,
+                                    lse2 ? " (ml2190)" : "");
                         }
                         else
                         {
@@ -5078,6 +6567,31 @@ static void *ios_mach_exception_thread( void *arg )
                             }
                         }
                     }
+                    /* [anon-cas] env.MADEIRA_ANON_CAS_FLUSH = 1, off by default. The CAS case below completes
+                     * a CAS on an anonymous alias but FEX is never told that code changed. A runtime that patches
+                     * a stub it has already run can then see ONE emulated CAS and call the same stale routine
+                     * millions of times a second, never presenting a frame; when the same CAS reaches FEX
+                     * instead, its handler drops the translation of the page and does the compare-and-swap itself
+                     * through the alias ("Handled self-modifying code") and the runtime goes on. Nothing in ntdll
+                     * can invalidate FEX's blocks, so with the switch a W or X CAS on an anonymous alias, naturally
+                     * aligned with its last byte in the same alias run, is not emulated: the fault goes on to the
+                     * guest. Every other store, and every CAS without the switch, takes the cases below. */
+                    else if (!in_jit && (insn & 0xbfa07c00u) == 0x88a07c00u && ios_anon_cas_flush_on() &&
+                             !((uintptr_t)fault_addr & ((insn & 0x40000000u) ? 7 : 3)) &&
+                             ios_jit_anon_alias_lookup( fault_addr + ((insn & 0x40000000u) ? 7 : 3) ) ==
+                                 rw_addr + ((insn & 0x40000000u) ? 7 : 3))
+                    {
+                        static unsigned cas_flush_logs;
+                        anon_cas_handoff = 1;
+                        ios_anon_cas_note( (unsigned long long)fault_addr, 1 );
+                        if (cas_flush_logs++ < 16)
+                            dprintf(STDERR_FILENO,
+                                    "[anon-cas] MADEIRA_ANON_CAS_FLUSH insn=%08x pc=%llx addr=%llx rw=%llx width=%u "
+                                    "handed to FEX (it drops the translation of the page and performs the CAS)\n",
+                                    insn, (unsigned long long)fault_pc,
+                                    (unsigned long long)fault_addr,
+                                    (unsigned long long)rw_addr, (insn & 0x40000000u) ? 8u : 4u);
+                    }
                     /* LD<OP> and CAS, the other read-modify-write atomics. FEX lowers a guest
                      * LOCK ADD/SUB/XADD/INC/DEC to LDADDAL, LOCK AND to LDCLRAL, LOCK OR to
                      * LDSETAL, LOCK XOR to LDEORAL and LOCK CMPXCHG to CASAL. A bundled JVM
@@ -5102,6 +6616,8 @@ static void *ios_mach_exception_thread( void *arg )
                             state.__fp = gpr[29];
                             state.__lr = gpr[30];
                             emulated = 1;
+                            if (!in_jit && (insn & 0x3fa07c00u) == 0x08a07c00u)   /* [anon-cas] for the [spin] report */
+                                ios_anon_cas_note( (unsigned long long)fault_addr, 0 );
                         }
                         {
                             static int rmw_n;
@@ -5165,6 +6681,51 @@ static void *ios_mach_exception_thread( void *arg )
                                          (unsigned long long)base, (unsigned long long)casp_rw );
                         }
                     }
+                    /* gen-store-1 (R-F1): every per-form emulator above declined. Try the ONE generic AArch64
+                     * store decoder (ios_store_decode.h: GPR/SIMD str/stur/sttr in all addressing modes, STP/STNP
+                     * W/X/S/D/Q, ST1-ST4 multi + single structure) before giving up with [store-undecoded].
+                     * Off switch: env.MADEIRA_GEN_STORE = 0. Runs only when nothing else emulated the store. */
+                    if (!emulated && !anon_cas_handoff && !watch_hit)
+                    {
+                        static int gs_on = -1;
+                        if (gs_on < 0)
+                        {
+                            const char *ge = getenv( "MADEIRA_GEN_STORE" );
+                            gs_on = !(ge && ge[0] == '0');
+                            dprintf( STDERR_FILENO, "[gen-store] rev=gen-store-1 %s\n", gs_on ? "on" : "off (MADEIRA_GEN_STORE=0)" );
+                        }
+                        struct ios_gen_store gs;
+                        uint64_t gx[32];
+                        unsigned char gv[32][16];
+                        int gi;
+                        for (gi = 0; gi < 29; gi++) gx[gi] = state.__x[gi];
+                        gx[29] = state.__fp; gx[30] = state.__lr; gx[31] = state.__sp;
+                        memset( gv, 0, sizeof(gv) );
+                        if (have_neon) memcpy( gv, neon_state.__v, sizeof(gv) );
+                        /* SIMD&FP stores need the vector registers; skip them if they could not be read */
+                        const int gs_simd = (insn & 0x04000000u) || (insn & 0x3f000000u) == 0x0c000000u ||
+                                            (insn & 0x3f000000u) == 0x0d000000u;
+                        if (gs_on && (have_neon || !gs_simd) &&
+                            ios_gen_store_decode( insn, gx, (const unsigned char (*)[16])gv, &gs ) &&
+                            fault_addr >= gs.ea && fault_addr - gs.ea < gs.size &&
+                            ios_alias_write( (uintptr_t)gs.ea, gs.data, gs.size, &alias_fault, honor_guest_prot ))
+                        {
+                            static int gs_n;
+                            if (gs.wb)
+                            {
+                                if (gs.rn == 31) state.__sp = gs.base_new;
+                                else if (gs.rn == 30) state.__lr = gs.base_new;
+                                else if (gs.rn == 29) state.__fp = gs.base_new;
+                                else state.__x[gs.rn] = gs.base_new;
+                            }
+                            emulated = 1;
+                            if (gs_n++ < 16)
+                                dprintf( STDERR_FILENO,
+                                         "[gen-store] rev=gen-store-1 #%d insn=0x%08x kind=%s ea=0x%llx size=%u wb=%d pc=0x%llx\n",
+                                         gs_n, insn, gs.kind, (unsigned long long)gs.ea, gs.size, gs.wb,
+                                         (unsigned long long)fault_pc );
+                        }
+                    }
                     if (!emulated && alias_fault && honor_guest_prot)
                     {
                         fault_addr = alias_fault;
@@ -5174,7 +6735,7 @@ static void *ios_mach_exception_thread( void *arg )
                      * in this decode list — every such miss previously cost a full
                      * run to name (ml349's STRB-reg took one). Print the insn so
                      * the next gap is a one-line diagnosis. Capped. */
-                    if (!emulated)
+                    if (!emulated && !anon_cas_handoff)
                     {
                         if (watch_hit)
                         {   /* ml1201: leave the page writable, re-execute the store natively */
@@ -5245,7 +6806,7 @@ static void *ios_mach_exception_thread( void *arg )
                                 /* ml694: EXACT ml691 shape -- 256-entry linear table,
                                  * threshold 32. This is the configuration that ran a full
                                  * session cleanly; the 32K hash is reverted, not resized. */
-                                enum { WX_SLOTS = 256, WX_THRESHOLD = 32 };
+                                enum { WX_SLOTS = 2048, WX_THRESHOLD = 32 };   /* wx-table-2048: was 256 */
                                 static struct { unsigned long long page; unsigned n, done; } wx[WX_SLOTS];
                                 static volatile unsigned wx_demoted, wx_failed, wx_full;
                                 unsigned long long pg = (unsigned long long)fault_addr & ~0x3fffull;
@@ -5623,9 +7184,9 @@ wx_done: ;
                     extern void *ios_jit_rx_base_global;
                     extern size_t ios_jit_pool_size_global;
                     uint64_t rx = (uint64_t)(uintptr_t)ios_jit_rx_base_global;
-                    int in_pool_rx = (rx && fa >= rx && fa < rx + ios_jit_pool_size_global) ||
+                    int in_pool_rx = (rx && ios_jit_rx_in_pool( (uintptr_t)fa )) ||
                                      ios_jit_low_contains( (uintptr_t)fa );   /* madeira-bcd pool-low */
-                    int in_band    = (fa >= 0x7C00000000ULL && fa < 0x8000000000ULL);
+                    int in_band    = ios_in_fex_arena( fa );   /* ml1298b */
 
                     if (in_pool_rx || in_band)
                     {
@@ -5739,8 +7300,7 @@ wx_done: ;
                          ios_jit_low_rw_contains( (uintptr_t)fa )))   /* madeira-bcd pool-low */
                         goto skip_reclaim_band;
                 }
-                if (!handled && fa != (uint64_t)fault_pc &&
-                    fa >= 0x7C00000000ULL && fa < 0x8000000000ULL)
+                if (!handled && fa != (uint64_t)fault_pc && ios_in_fex_arena( fa ))   /* ml1298b */
                 {
                     static volatile uint64_t rr_pg[16] = {0};
                     static volatile uint32_t rr_n[16]  = {0};
@@ -5836,6 +7396,10 @@ skip_reclaim_band: ;
             }
 
 dispatch_guest_fault:
+            /* [emulate-mrs] an ARM64 program's `mrs` of CurrentEL or an ID register: emulate and resume. */
+            if (!handled && req->exception == EXC_BAD_INSTRUCTION && ios_emulate_mrs( &state ))
+                handled = 1;
+
             /* madeira-bcd: a thread of an EXITED pseudo-process woke into its
              * reclaimed JIT copies; its ntdll copy is gone too, so guest SEH can
              * only re-fault until the ml461/ml465 terminal kills the whole app
@@ -5909,11 +7473,11 @@ dispatch_guest_fault:
                     void *fex_state_q = NULL;
                     if (teb_q)
                     {
-                        void *cpuarea = *(void**)(teb_q + 0x1788);
-                        if (cpuarea) fex_state_q = *(void**)((char*)cpuarea + 0x30);
+                        void *cpuarea = (void *)(uintptr_t)ios_er_rd64( teb_q + 0x1788 );   /* ml-erE191 */
+                        if (cpuarea) fex_state_q = (void *)(uintptr_t)ios_er_rd64( (uintptr_t)cpuarea + 0x30 );
                     }
                     uint64_t state_rip_q = fex_state_q ?
-                        ((uint64_t*)fex_state_q)[0x18 / 8] : 0;
+                        ios_er_rd64( (uintptr_t)fex_state_q + 0x18 ) : 0;   /* ml-erE191 */
                     /* First-seen tracker: 32-slot hash by RIP. */
                     static volatile uint64_t seen_rip[32] = {0};
                     static volatile uint32_t seen_count[32] = {0};
@@ -5953,6 +7517,8 @@ dispatch_guest_fault:
                      * This does NOT fix the missing commit -- it stops one page from
                      * eating an entire run, and dumps the region layout around it so the
                      * owner can be identified and the real fix aimed correctly. */
+                    /* MADEIRA_FAULT_GUARD_GUEST_RIP: the breaker counts memory faults only (see ios_fault_guard_guest_on) */
+                    if (req->exception == EXC_BAD_ACCESS || !ios_fault_guard_guest_on())
                     {
                         static struct { uint64_t thread, page, pc, addr; uint32_t n, page_n; unsigned seq; } stk[16];
                         const int ss = ios_fault_slot( (uint64_t)thread );
@@ -5985,6 +7551,25 @@ dispatch_guest_fault:
                             stk[ss].thread = (uint64_t)thread;
                             stk[ss].seq = dseq;
                             stk[ss].page = 0;
+                        }
+
+                        /* [fault-progress], MADEIRA_FAULT_LOOP_GUEST_PROGRESS: a breakpoint trap of
+                         * a verified FEX frame whose guest RIP moved is progress; forgetting the run makes the tests below take
+                         * their "new run" branch (counters at 0, nothing diverted). Off: never evaluated. */
+                        if (ios_fault_loop_guest_progress_on())
+                        {
+                            uint64_t previous_rip = 0;
+                            if (ios_fault_loop_guest_progress( &ios_fault_progress_last, thread_teb, req->exception,
+                                                               (uintptr_t)fex_state_q, state.__x[28], state_rip_q, &previous_rip ))
+                            {
+                                static unsigned progress_reports;
+                                if (previous_rip && progress_reports++ < 16)
+                                    dprintf( STDERR_FILENO,
+                                        "[fault-progress] host pc=0x%llx guest RIP 0x%llx -> 0x%llx; the repeat count restarts\n",
+                                        (unsigned long long)fault_pc_check, (unsigned long long)previous_rip,
+                                        (unsigned long long)state_rip_q );
+                                stk[ss].page = 0;
+                            }
                         }
 
                         if (fpage == stk[ss].page && fault_pc_check == stk[ss].pc &&
@@ -7607,6 +9192,12 @@ static void ios_setup_mach_exception_handler( thread_t pe_thread, uintptr_t teb,
         {
             const char *e = getenv( "MADEIRA_MACH_ALIGN_FAULT" );
             ios_mach_align_fault_enabled = !(e && e[0] == '0');
+            e = getenv( "MADEIRA_LSE_FEX" );
+            ios_lse_fex_on = !(e && e[0] == '0');
+            e = getenv( "MADEIRA_LSE_FEX_SAME" );
+            ios_lse_fex_same_on = (e && e[0] == '1');
+            e = getenv( "MADEIRA_SWP_NOOP" );
+            ios_swp_noop_on = !(e && e[0] == '0');
             if (!ios_mach_align_fault_enabled)
                 ERR("[unaligned-atomic] Mach-path alignment classification DISABLED by "
                     "MADEIRA_MACH_ALIGN_FAULT=0: alignment faults are delivered as c0000005 there\n");
@@ -7703,6 +9294,39 @@ static void syscall_frame_fixup_for_fastpath( struct syscall_frame *frame )
     frame->x[17] = frame->sp;
 }
 
+/* wine-emu-dispatch-gap: bytes left alone below the program's stack pointer when a resume goes through
+ * KiUserEmulationDispatcher (see signal_set_full_context). Read once; logs its state once. */
+static ULONG_PTR ios_emu_dispatch_gap(void)
+{
+    static int state = -1;
+    int v = state;
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_EMU_DISPATCH_GAP" );
+        v = (e && e[0] == '1' && !e[1]) ? 16 : 0;
+        if (__sync_bool_compare_and_swap( &state, -1, v ) && v)
+            dprintf( 2, "[emu-dispatch-gap] on (MADEIRA_EMU_DISPATCH_GAP=1)\n" );
+    }
+    return v;
+}
+
+/* madeira fix-marker: bcd-emu-ret-fastpath-1 (switch for the Upstream Madeira #658 port in
+ * signal_set_full_context). Read once per process; logs its state once. */
+static int ios_emu_ret_fastpath_on(void)
+{
+    static int state = -1;
+    int v = state;
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_EMU_RET_FASTPATH" );
+        v = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+        if (__sync_bool_compare_and_swap( &state, -1, v ))
+            dprintf( 2, "[emu-ret-fastpath] rev=compat-emu-ret-fastpath-1 %s\n",
+                     v ? "on (MADEIRA_EMU_RET_FASTPATH=1)" : "off" );
+    }
+    return v;
+}
+
 /***********************************************************************
  *           save_fpu
  *
@@ -7788,16 +9412,76 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 }
 
 
+/* madeira [keep-jit-regs] (ported from TimmyTurner51/fh6-wine-fex wine/arm64ec-frame-regs.patch, Wine is LGPL-2.1;
+ * permission also given by the author on Discord, per the maintainer). An ARM64EC context has no room for the registers
+ * x64 does not use, so a translation to and from one zeroes x13, x14, x23, x24 and x28, and FEX's JIT keeps live
+ * values there. Put them back when the context still describes the same instruction (pc check).
+ * Off by default: env MADEIRA_EC_KEEP_JIT_REGS=1 turns it on. Log: [keep-jit-regs] on first use. */
+static int keep_jit_regs_on( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *env = getenv( "MADEIRA_EC_KEEP_JIT_REGS" );
+        on = env && env[0] == '1' && !env[1];
+    }
+    return on;
+}
+
+struct keep_jit_regs
+{
+    ULONG64 pc, x13, x14, x23, x24, x28;
+};
+
+static void keep_jit_regs_save( struct keep_jit_regs *r, ULONG64 pc, const ULONG64 *x )
+{
+    r->pc = pc;
+    r->x13 = x[13];
+    r->x14 = x[14];
+    r->x23 = x[23];
+    r->x24 = x[24];
+    r->x28 = x[28];
+}
+
+static void keep_jit_regs_restore( const struct keep_jit_regs *r, CONTEXT *ctx )
+{
+    extern int ios_is_arm64ec_cur(void);
+    static LONG said;
+    if (!keep_jit_regs_on() || !ios_is_arm64ec_cur() || ctx->Pc != r->pc || !r->x28 || ctx->X[28]) return;
+    ctx->X[13] = r->x13;
+    ctx->X[14] = r->x14;
+    ctx->X[23] = r->x23;
+    ctx->X[24] = r->x24;
+    ctx->X[28] = r->x28;
+    if (InterlockedIncrement( &said ) <= 8) dprintf( 2, "[keep-jit-regs] suspend: restored x13/x14/x23/x24/x28 at pc %p rev=keep-jit-regs-1\n", (void *)ctx->Pc );
+}
+
+/* The syscall frame still has the caller-saved JIT state when a helper that called into ntdll returns. */
+static void keep_jit_regs_frame( CONTEXT *ctx, const struct syscall_frame *frame )
+{
+    extern int ios_is_arm64ec_cur(void);
+    static LONG said;
+    if (!keep_jit_regs_on() || !ios_is_arm64ec_cur() || (ctx->ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) return;
+    if (ctx->X[28] || !frame->x[28] || !is_ec_code( ctx->Pc )) return;
+    ctx->X[23] = frame->x[23];
+    ctx->X[24] = frame->x[24];
+    ctx->X[28] = frame->x[28];
+    if (InterlockedIncrement( &said ) <= 8) dprintf( 2, "[keep-jit-regs] frame: restored x23/x24/x28 at pc %p rev=keep-jit-regs-1\n", (void *)ctx->Pc );
+}
+
 /***********************************************************************
  *           signal_set_full_context
  */
 NTSTATUS signal_set_full_context( CONTEXT *context )
 {
     extern int ios_is_arm64ec_cur(void);
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     ULONG_PTR ml944_req_pc = context->Pc, ml944_req_sp = context->Sp;
     DWORD ml944_req_flags = context->ContextFlags;
-    NTSTATUS status = NtSetContextThread( GetCurrentThread(), context );
+    NTSTATUS status;
+
+    keep_jit_regs_frame( context, frame );
+    status = NtSetContextThread( GetCurrentThread(), context );
 
     if (!status && (context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER)
         frame->restore_flags |= CONTEXT_INTEGER;
@@ -7895,7 +9579,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         /* madeira-bcd pool-low: FEX's code buffers in region C are pool code
          * too -- a resume there bounced through the emulation dispatcher would
          * make the guest "execute" FEX's own code. */
-        if ((rx && psz && frame->pc >= rx && frame->pc < rx + psz) ||
+        if ((rx && psz && ios_jit_rx_in_pool( (uintptr_t)frame->pc )) ||   /* pool-pair-below: a hole (exe window) is guest code */
             ios_jit_low_contains( (uintptr_t)frame->pc ))
         {
             static int bounce_saved;
@@ -7906,7 +9590,11 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
         }
         else
         {
-            CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+            /* wine-emu-dispatch-gap: Wine commit fede0b891ad5 (Jacek Caban for CodeWeavers, Dec 20 2026, LGPL-2.1+):
+             * Windows leaves the 16 bytes below the stack pointer alone here. Mono's Boehm GC may suspend a thread in a
+             * thunk that pops its stack and then jumps to an address still stored below it; the context record
+             * written there destroyed that address. env.MADEIRA_EMU_DISPATCH_GAP = 1 in a game's own config. */
+            CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT) - ios_emu_dispatch_gap()) & ~15);
 
             user_context->ContextFlags = CONTEXT_FULL;
             NtGetContextThread( GetCurrentThread(), user_context );
@@ -7983,6 +9671,15 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
             }
             frame->sp = (ULONG_PTR)user_context;
             frame->pc = (ULONG_PTR)IOS_PFUNC(KiUserEmulationDispatcher);
+            /* madeira fix-marker: bcd-emu-ret-fastpath-1
+             * Upstream Madeira #658 (TimmyTurner51), taken via BCD 0.1.1009 (thebcd69,
+             * https://github.com/thebcd69/bcd-games commit 438afa4): KiUserEmulationDispatcher reads
+             * CONTEXT from SP and does not consume x16/x17; the fixup lets
+             * __wine_syscall_dispatcher_return take the userspace ret-x16 fastpath
+             * instead of raise(SIGUSR2).
+             * Madeira change (Dec 11 2026): OFF by default; env.MADEIRA_EMU_RET_FASTPATH = 1 in ONE
+             * game's own config turns it on. Unset or 0 = the code before this fix, unchanged. */
+            if (ios_emu_ret_fastpath_on()) syscall_frame_fixup_for_fastpath( frame );
         }
     }
     return status;
@@ -8006,7 +9703,7 @@ void *get_wow_context( CONTEXT *context )
     /* Owner-aware (X3): the CPU area machine follows the current thread's
      * pseudo-process, not the session's main exe. */
     extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
-    return get_cpu_area( ios_cur_image_info()->Machine );
+    return get_cpu_area( get_thread_data(), ios_cur_image_info()->Machine );
 }
 
 
@@ -8016,7 +9713,7 @@ void *get_wow_context( CONTEXT *context )
  */
 NTSTATUS WINAPI NtSetContextThread( HANDLE handle, const CONTEXT *context )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     NTSTATUS ret = STATUS_SUCCESS;
     BOOL self = (handle == GetCurrentThread());
     DWORD flags = context->ContextFlags & ~CONTEXT_ARM64;
@@ -8172,7 +9869,7 @@ static int get_context_from_amd64_area( HANDLE handle, CONTEXT *context, DWORD n
  */
 NTSTATUS WINAPI NtGetContextThread( HANDLE handle, CONTEXT *context )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     DWORD needed_flags = context->ContextFlags & ~CONTEXT_ARM64;
     BOOL self = (handle == GetCurrentThread());
 
@@ -8234,7 +9931,7 @@ NTSTATUS set_thread_wow64_context( HANDLE handle, const void *ctx, ULONG size )
         if (ret || !self) return ret;
     }
 
-    if (!(frame = get_cpu_area( machine ))) return STATUS_INVALID_PARAMETER;
+    if (!(frame = get_cpu_area( get_thread_data(), machine ))) return STATUS_INVALID_PARAMETER;
 
     switch (machine)
     {
@@ -8358,7 +10055,7 @@ NTSTATUS get_thread_wow64_context( HANDLE handle, void *ctx, ULONG size )
         if (ret || !self) return ret;
     }
 
-    if (!(frame = get_cpu_area( machine ))) return STATUS_INVALID_PARAMETER;
+    if (!(frame = get_cpu_area( get_thread_data(), machine ))) return STATUS_INVALID_PARAMETER;
 
     switch (machine)
     {
@@ -8487,6 +10184,140 @@ static void ios_log_guest_exception( const char *via, const EXCEPTION_RECORD *re
             rec->ExceptionAddress, (unsigned long long)pc, (unsigned int)rec->NumberParameters,
             rec->NumberParameters > 0 ? (unsigned long long)rec->ExceptionInformation[0] : 0,
             rec->NumberParameters > 1 ? (unsigned long long)rec->ExceptionInformation[1] : 0);
+    /* rev=illegal-insn-words: an illegal-instruction exception (c000001d) raised from FEX code
+     * names a host pc inside the JIT pool. The report's [guest-insn] line cannot say what executed
+     * there (it needs a registered x64 text window, and the terminate path reads the emulator's
+     * rip, not the faulting one), so print the ARM words around that pc: the faulting word and
+     * 8 before / 7 after. mach_vm_read_overwrite cannot fault. First 6 per session.
+     * Off: env MADEIRA_ILLEGAL_INSN_WORDS=0. Reads only. */
+    if (rec->ExceptionCode == 0xc000001d)
+    {
+        static volatile int words_n;
+        const char *off = getenv( "MADEIRA_ILLEGAL_INSN_WORDS" );
+        if ((!off || off[0] != '0') && __sync_add_and_fetch( &words_n, 1 ) <= 6)
+        {
+            uint32_t w[16];
+            char line[16 * 9 + 1];
+            mach_vm_size_t got = 0;
+            mach_vm_address_t at = ((mach_vm_address_t)pc & ~(mach_vm_address_t)3) - 8 * 4;
+            unsigned i, have = 0;
+            memset( w, 0, sizeof(w) );
+            if (pc >= 32 && mach_vm_read_overwrite( mach_task_self(), at, sizeof(w), (mach_vm_address_t)w, &got ) == KERN_SUCCESS)
+                have = (unsigned)(got / 4);
+            for (i = 0; i < 16; i++)
+                if (i < have) snprintf( line + i * 9, 10, "%08x ", w[i] );
+                else memcpy( line + i * 9, "???????? ", 9 );
+            line[16 * 9] = 0;
+            dprintf(2, "[illegal-insn] c000001d pc=%llx ec-addr=%p words(-8..+7, pc is 9th)=%s rev=illegal-insn-words\n",
+                    (unsigned long long)pc, rec->ExceptionAddress, line);
+            {
+                extern void ios_illegal_owner_report( uint64_t pc );
+                ios_illegal_owner_report( (uint64_t)pc );
+            }
+        }
+    }
+    /* rev=illegal-x64-bytes: the [illegal-insn] line above shows only the ARM words at the pool pc
+     * (a fixed stub, "...50c" in every run), never the x64 instruction the game ran. Read the FEX
+     * State.rip of this thread (teb+0x1788 -> cpuarea+0x30 -> state+0x18, the same chain the
+     * [fault_rip] probe uses) and print 16 bytes before and 32 bytes from it. A rip in the JIT
+     * pool would mean a leaked host pc (the bytes are then ARM, not x64).
+     * Every read goes through mach_vm_read_overwrite, which cannot fault. First 6 per session.
+     * Off: env MADEIRA_ILLEGAL_X64_BYTES=0. Reads only. */
+    if (rec->ExceptionCode == 0xc000001d)
+    {
+        static volatile int x64b_n;
+        const char *off = getenv( "MADEIRA_ILLEGAL_X64_BYTES" );
+        if ((!off || off[0] != '0') && __sync_add_and_fetch( &x64b_n, 1 ) <= 6)
+        {
+            mach_vm_size_t got = 0;
+            uint64_t cpuarea = 0, state = 0, rip = 0;
+            char line[48 * 3 + 1];
+            unsigned i;
+            uint64_t teb = (uint64_t)(uintptr_t)NtCurrentTeb();
+            if (!teb || mach_vm_read_overwrite( mach_task_self(), teb + 0x1788, 8, (mach_vm_address_t)&cpuarea, &got ) != KERN_SUCCESS || got != 8) cpuarea = 0;
+            if (cpuarea && (mach_vm_read_overwrite( mach_task_self(), cpuarea + 0x30, 8, (mach_vm_address_t)&state, &got ) != KERN_SUCCESS || got != 8)) state = 0;
+            if (state && (mach_vm_read_overwrite( mach_task_self(), state + 0x18, 8, (mach_vm_address_t)&rip, &got ) != KERN_SUCCESS || got != 8)) rip = 0;
+            for (i = 0; i < 48; i++)
+            {
+                unsigned char c = 0;
+                got = 0;
+                if (rip >= 16 && mach_vm_read_overwrite( mach_task_self(), rip - 16 + i, 1, (mach_vm_address_t)&c, &got ) == KERN_SUCCESS && got == 1)
+                    snprintf( line + i * 3, 4, "%02x ", c );
+                else memcpy( line + i * 3, "?? ", 3 );
+            }
+            line[48 * 3] = 0;
+            dprintf(2, "[illegal-x64] c000001d state.rip=%llx bytes(-16..+31, rip is 17th)=%s rev=illegal-x64-bytes\n",
+                    (unsigned long long)rip, line);
+        }
+    }
+    /* madeira-bcd [guest-data]: for an access violation, describe the address it
+     * touched (ios_describe_fault_data). Once per distinct fault (raise and
+     * dispatch both come here), the first 8 per session. */
+    if (rec->ExceptionCode == 0xc0000005 && rec->NumberParameters >= 2)
+    {
+        extern void ios_describe_fault_data( const void *addr, int access, char *buf, size_t len );
+        static ULONG_PTR last_addr, last_data;
+        static volatile int data_n;
+        if (((ULONG_PTR)rec->ExceptionAddress != last_addr || rec->ExceptionInformation[1] != last_data) &&
+            __sync_add_and_fetch( &data_n, 1 ) <= 8)
+        {
+            char line[400];
+            last_addr = (ULONG_PTR)rec->ExceptionAddress;
+            last_data = rec->ExceptionInformation[1];
+            ios_describe_fault_data( (const void *)rec->ExceptionInformation[1], (int)rec->ExceptionInformation[0],
+                                     line, sizeof(line) );
+            dprintf(2, "[guest-data] c0000005 tid=%04x %s | pc=%llx\n",
+                    (unsigned int)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread, line, (unsigned long long)pc);
+        }
+    }
+    /* madeira ml-erE255 [ods-safe-read]: env.MADEIRA_ODS_SAFE_READ = 0 turns it off (default on).
+     * The two lines below printed the guest's string straight from ExceptionInformation[1]. This runs
+     * in unix code (setup_raise_exception and the Mach delivery path), so a bad pointer in a
+     * DBG_PRINTEXCEPTION record (anti-debug code raises such records) faulted inside ntdll, where
+     * Windows would just deliver the exception. With this on the string is copied first with
+     * mach_vm_read_overwrite, which cannot fault; an unreadable one prints <unreadable>. */
+    {
+        static int ods_safe = -1;
+        if (ods_safe < 0)
+        {
+            const char *e = getenv( "MADEIRA_ODS_SAFE_READ" );
+            ods_safe = (e && e[0] == '0' && !e[1]) ? 0 : 1;   /* "0" = old raw reads */
+        }
+        if (ods_safe && (rec->ExceptionCode == 0x40010006 || rec->ExceptionCode == 0x4001000a) &&
+            rec->NumberParameters >= 2 && rec->ExceptionInformation[1])
+        {
+            const int wide = rec->ExceptionCode == 0x4001000a;
+            unsigned char raw[512];
+            char buf[256];
+            mach_vm_size_t got = 0;
+            size_t want = wide ? 255 * sizeof(WCHAR) : (rec->ExceptionInformation[0] > 512 ? 512 : (size_t)rec->ExceptionInformation[0]);
+            size_t i, have = 0;
+            /* read only what is mapped: stop at each 4 KB boundary (a 16 KB host page holds four), then try the next */
+            uint64_t src = (uint64_t)rec->ExceptionInformation[1];
+            while (have < want)
+            {
+                size_t chunk = 0x1000 - (size_t)((src + have) & 0xfff);
+                if (chunk > want - have) chunk = want - have;
+                got = 0;
+                if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(src + have), chunk,
+                                            (mach_vm_address_t)(uintptr_t)(raw + have), &got ) != KERN_SUCCESS || !got) break;
+                have += (size_t)got;
+            }
+            if (!have && want)
+                dprintf(2, "[exc-disp]   OutputDebugString%s: <unreadable %p> (ml-erE255)\n", wide ? "W" : "A",
+                        (void *)(uintptr_t)src);
+            else if (!wide)
+                dprintf(2, "[exc-disp]   OutputDebugStringA: \"%.*s\"\n", (int)strnlen( (const char *)raw, have ), (const char *)raw);
+            else
+            {
+                const WCHAR *ws = (const WCHAR *)raw;
+                for (i = 0; i < 255 && i < have / sizeof(WCHAR) && ws[i]; i++) buf[i] = (ws[i] < 128) ? (char)ws[i] : '?';
+                buf[i] = 0;
+                dprintf(2, "[exc-disp]   OutputDebugStringW: \"%s\"\n", buf);
+            }
+            return;
+        }
+    }
     if (rec->ExceptionCode == 0x40010006 && rec->NumberParameters >= 2 &&
         rec->ExceptionInformation[1])   /* DBG_PRINTEXCEPTION_C: [0]=len [1]=char* */
         dprintf(2, "[exc-disp]   OutputDebugStringA: \"%.*s\"\n",
@@ -8513,7 +10344,7 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
     ios_log_guest_exception( "raise", rec, context->Pc );
     ios_note_guest_delivery( (uint64_t)pthread_mach_thread_np( pthread_self() ) );   /* restarts [fault-stuck] */
 
-    status = send_debug_event( rec, context, TRUE, TRUE );
+    status = send_debug_event( get_thread_data(), rec, context, TRUE );
     if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
     {
         restore_context( context, sigcontext );
@@ -8526,7 +10357,7 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
     /* fix up instruction pointer in context for EXCEPTION_BREAKPOINT */
     if (rec->ExceptionCode == EXCEPTION_BREAKPOINT) context->Pc -= 4;
 
-    stack = virtual_setup_exception( stack_ptr, sizeof(*stack), rec );
+    stack = virtual_setup_exception( get_thread_data(), stack_ptr, sizeof(*stack), rec );
     stack->rec = *rec;
     stack->context = *context;
     context_init_empty_xstate( &stack->context, stack->redzone );
@@ -8546,6 +10377,60 @@ static void setup_raise_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec
  *
  * Modify the signal context to call the exception raise function.
  */
+#ifdef WINE_IOS
+/* [fault-addr] zomboid-memmove-fault-log, log only, env.MADEIRA_FAULT_ADDR_LOG = 1 (off by default).
+ * Project Zomboid (180/183/184) dies right after one fault in a pool image copy (ucrtbase memmove +0x61900,
+ * `str x8,[x10,#8]`) and the "pool pc -> PE ExceptionAddress" line does not say which page it was. For each
+ * exception raised from a pool-image pc this adds: the faulting data address and access type (access
+ * violations / in-page errors: ExceptionInformation[1] and [0]), the Windows thread id and TEB (from the
+ * faulting thread's x18, so it is right on the Mach delivery path too), whether this host thread is the
+ * iOS main thread, the instruction word, and the outcome AT THIS POINT: every fault that reaches
+ * setup_exception was NOT replayed by the store/alias emulators (those return before it) and is handed to
+ * the game's own handler; whether that handler then skips the instruction shows as the next fault or
+ * resume of the same thread. At most 200 lines a process, then a count every 1000. */
+static void ios_fault_addr_log( ucontext_t *sigcontext, const EXCEPTION_RECORD *rec, uint64_t pe )
+{
+    static int enabled = -1;
+    static unsigned long n;
+    unsigned long c;
+    const TEB *teb = (const TEB *)(uintptr_t)REGn_sig(18, sigcontext);
+    uint32_t insn = 0;
+    const char *access = "-";
+    ULONG_PTR addr = 0;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_FAULT_ADDR_LOG" );
+        enabled = e && *e && *e != '0';
+    }
+    if (!enabled) return;
+    c = __sync_add_and_fetch( &n, 1 );
+    if (c > 200)
+    {
+        if (c % 1000 == 0) ERR( "[fault-addr] %lu pool-pc exceptions so far (lines capped at 200)\n", c );
+        return;
+    }
+    if ((rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || rec->ExceptionCode == EXCEPTION_IN_PAGE_ERROR)
+        && rec->NumberParameters >= 2)
+    {
+        addr = rec->ExceptionInformation[1];
+        switch (rec->ExceptionInformation[0])
+        {
+        case EXCEPTION_READ_FAULT:    access = "read"; break;
+        case EXCEPTION_WRITE_FAULT:   access = "write"; break;
+        case EXCEPTION_EXECUTE_FAULT: access = "execute"; break;
+        default:                      access = "other"; break;
+        }
+    }
+    (void)ios_fault_read_insn( (uint64_t)PC_sig(sigcontext), &insn );
+    ERR( "[fault-addr] #%lu code %08x pool pc %p (PE %p, insn 0x%08x) %s address %p | tid %04lx teb %p | ios-main-thread %d | "
+         "outcome: not replayed, raised to the game's handler (off: env.MADEIRA_FAULT_ADDR_LOG = 0)\n",
+         c, (unsigned)rec->ExceptionCode, (void *)PC_sig(sigcontext), (void *)(uintptr_t)pe, (unsigned)insn, access,
+         (void *)addr, teb ? (unsigned long)HandleToULong( teb->ClientId.UniqueThread ) : 0ul, teb,
+         pthread_main_np() );
+}
+#endif
+
 static void setup_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
 {
     CONTEXT context;
@@ -8568,6 +10453,7 @@ static void setup_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
             { static unsigned long pe_storm; if (ios_sig_storm_gate( &pe_storm ))
             ERR( "setup_exception: pool pc %p -> PE ExceptionAddress %p\n",
                  (void *)PC_sig(sigcontext), rec->ExceptionAddress ); }
+            ios_fault_addr_log( sigcontext, rec, pe );
         }
     }
 #endif
@@ -8577,6 +10463,43 @@ static void setup_exception( ucontext_t *sigcontext, EXCEPTION_RECORD *rec )
 
 
 #ifdef WINE_IOS
+/* [smc-loop], log only, once per process: the 256th identical delivery of a run (the point where "[redeliv] 256 ... storm
+ * forming" prints) says what stands at the fault. A packed 32-bit program that prints "Handled self-modifying code" 2,000
+ * times and then meets the guard left no line that said which instruction keeps writing, what the page is (host protection,
+ * an alias or not) and whether the code is the pool's. Reads only (a checked Mach read and a region query); nothing is
+ * written, stopped or protected. */
+static void ios_smc_loop_diag( uint64_t thread, uint64_t pc, uint64_t fault_addr, uint32_t code )
+{
+    extern void *ios_jit_rx_base_global;
+    extern size_t ios_jit_pool_size_global;
+    static volatile int said;
+    mach_vm_address_t ra = (mach_vm_address_t)fault_addr;
+    mach_vm_size_t rs = 0;
+    vm_region_basic_info_data_64_t ri;
+    mach_msg_type_number_t rc = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t ro = MACH_PORT_NULL;
+    uint32_t insn = 0;
+    uintptr_t rw;
+    uint64_t rx = (uint64_t)(uintptr_t)ios_jit_rx_base_global;
+    int in_region;
+
+    if (__sync_add_and_fetch( &said, 1 ) > 1) return;
+    (void)ios_fault_read_insn( pc, &insn );
+    in_region = fault_addr && mach_vm_region( mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &rc, &ro ) == KERN_SUCCESS &&
+                ra <= (mach_vm_address_t)fault_addr;
+    rw = fault_addr ? ios_jit_anon_alias_lookup( (uintptr_t)fault_addr ) : 0;
+    dprintf( 2, "[smc-loop] mach thread 0x%llx: 256 identical deliveries of code %08x, host pc 0x%llx (insn 0x%08x%s), "
+                "address 0x%llx; page: %s; anonymous RWX alias: %s\n",
+             (unsigned long long)thread, (unsigned)code, (unsigned long long)pc, (unsigned)insn,
+             rx && pc >= rx && pc < rx + ios_jit_pool_size_global ? ", in the JIT pool" : "",
+             (unsigned long long)fault_addr,
+             in_region ? "see next line" : "no region", rw ? "yes" : "no" );
+    if (in_region)
+        dprintf( 2, "[smc-loop]   host region 0x%llx+0x%llx prot=%d max=%d shared=%d%s\n", (unsigned long long)ra, (unsigned long long)rs,
+                 ri.protection, ri.max_protection, ri.shared,
+                 rw ? "" : " (no alias: this page is written directly or not at all)" );
+}
+
 /***********************************************************************
  *           ios_mach_deliver_guest_exception  (ml369, #63)
  *
@@ -8609,6 +10532,126 @@ static int ios_emulate_unaligned_guest_access(ucontext_t *ctx, uint32_t insn, ui
 static int ios_native_unaligned_emulate( ucontext_t *ctx, uint32_t insn, uintptr_t addr, uint64_t pc );
 static uint64_t ios_app_text_lo, ios_app_text_hi;
 
+/* [redeliv] child-only ending: WHAT THE REDELIVERY GUARD ENDS WHEN IT GIVES UP ON A STORM.
+ *
+ * The guard below ("2000 identical redeliveries") has always ended the whole app with task_terminate(). Wine runs
+ * in-process here, so a storm in a helper process of a launcher (a browser-engine helper storming on an unmapped
+ * stack, say) closed the app while the launcher itself was fine. Now, when the storming thread is in guest code (the
+ * JIT pool or region C, where it holds no host lock):
+ *   - its PEB is on the dead list (a laggard of a child that has already ended): only that thread is ended;
+ *   - its PEB is a live child of the session (not the first process, not one that owns the fixed-base main image,
+ *     whose retirement needs its own thread's server connection): that process is ended the way an exit ends it
+ *     (ios_end_child_process_async, from a worker thread), then the thread;
+ *   - anything else (the session's first process, an unknown identity, host code): the whole app, as before.
+ * At most 32 such endings per session; past that the old ending comes back. Called on the Mach exception thread with
+ * the storming thread held in its exception; the PEB is read with vm_read_overwrite. 1 = dealt with, the app goes on;
+ * 0 = the guard ends the app as it always did. env.MADEIRA_REDELIV_CHILD_ONLY = 0 brings the old ending back for every
+ * storm. */
+static int ios_storm_end_child_only( thread_t thread, uintptr_t thread_teb, uint64_t pc )
+{
+    extern int ios_peb_is_dead( const void *peb );
+    extern int ios_peb_is_live_child( const void *peb );
+    extern int ios_exe_win_owned_by( void *peb );
+    extern int ios_end_child_process_async( void *peb, int status );
+    static int enabled = -1;
+    static volatile int ended;
+    void *peb = NULL;
+    vm_size_t got = sizeof(peb);
+    int whole_process;
+    kern_return_t kr;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_REDELIV_CHILD_ONLY" );
+        enabled = !(e && e[0] == '0' && !e[1]);
+    }
+    if (!enabled || !thread_teb || ended >= 32) return 0;
+    if (!ios_fault_pc_is_jit( pc )) return 0;   /* host code may hold a lock: keep the old ending */
+    if (vm_read_overwrite( mach_task_self(), (vm_address_t)(thread_teb + offsetof(TEB, Peb)), sizeof(peb),
+                           (vm_address_t)&peb, &got ) != KERN_SUCCESS || got != sizeof(peb) || !peb)
+        return 0;
+    if (ios_peb_is_dead( peb )) whole_process = 0;
+    else if (ios_peb_is_live_child( peb ) && !ios_exe_win_owned_by( peb )) whole_process = 1;
+    else return 0;
+
+    if (whole_process)
+    {
+        dprintf( 2, "[redeliv] the storm is in a child Windows process (peb=%p, thread teb=0x%llx), not the session's first one: "
+                    "ending that process and that thread only, the app keeps running\n",
+                 peb, (unsigned long long)thread_teb );
+        if (!ios_end_child_process_async( peb, (int)STATUS_ACCESS_VIOLATION )) return 0;   /* could not start: the old ending */
+    }
+    else
+        dprintf( 2, "[redeliv] the storm is in a thread of a child process that has already ended (peb=%p, teb=0x%llx): "
+                    "ending that thread only\n", peb, (unsigned long long)thread_teb );
+    kr = thread_terminate( thread );
+    if (kr != KERN_SUCCESS) kr = thread_suspend( thread );
+    __sync_fetch_and_add( &ended, 1 );
+    dprintf( 2, "[redeliv] the storming thread is ended (kr=%d)\n", (int)kr );
+    return 1;
+}
+
+/* [syscall-guard] A GUARD page hit inside a system call that guards itself with __TRY.
+ *
+ * The Mach exception thread asks Wine's page machinery about every fault first. For a guard page that is not a stack
+ * guard it clears VPROT_GUARD and answers STATUS_GUARD_PAGE_VIOLATION, and the code below went straight to `dispatch`,
+ * skipping the guest-pc gate that every other fault passes. When the faulting code is a unix-side system call (a memmove
+ * of NtReadVirtualMemory on the process's own memory), that pushed a guest exception frame onto the kernel stack, where
+ * no guest frame is inside the stack limits: "call_seh_handlers invalid frame", "Exception frame is not in stack limits",
+ * NtTerminateProcess(0x1f), exit 31. Seen on The Binding of Isaac: Rebirth (Test 8, Nov 10): five probes of PROT_NONE
+ * pages failed cleanly through [syscall-fault], then the sixth landed on a guard page and ended the game.
+ *
+ * Decline instead (return 0), exactly as the gate does for an access violation at a host pc: the kernel then raises SIGBUS
+ * on the faulting thread, and bus_handler's [syscall-fault] returns to the __EXCEPT block, so the call fails with a status
+ * as it does on Windows. Only when the pc is outside guest code AND that thread's jmp_buf is set (a __TRY is active);
+ * a guard page hit by guest code, or by unix code without a __TRY, is dispatched as before. The jmp_buf is read with
+ * mach_vm_read_overwrite, since this thread must never fault. MADEIRA_GUARD_SYSCALL_FAULT=0 restores the old dispatch. */
+static int ios_mach_guard_in_syscall_try( uint64_t pc, uintptr_t rxb, size_t pool_size, uintptr_t teb_addr,
+                                          NTSTATUS st, uint64_t fault_addr )
+{
+    static int enabled = -1;
+    static int said;
+    struct thread_data *td = NULL;
+    void *jb = NULL;
+    mach_vm_size_t got = 0;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_GUARD_SYSCALL_FAULT" );
+        enabled = !(e && e[0] == '0');
+    }
+    if (!enabled) return 0;
+    if (st != STATUS_GUARD_PAGE_VIOLATION) return 0;
+    /* the same guest-side test as the gate after the page machinery */
+    if ((rxb && pc >= rxb && pc < rxb + pool_size) ||
+        ios_jit_low_contains( (uintptr_t)pc ) ||
+        pc < 0x100000000ULL ||
+        (pc >= 0x7000000000ULL && pc < 0x7400000000ULL))
+        return 0;
+    if (!teb_addr) return 0;
+    /* Wine 11.22: jmp_buf moved from the TEB to the thread data block. virtual_ios.c
+     * init_teb() keeps a back pointer to that block in the TEB (IOS_TEB_THREAD_DATA_SLOT),
+     * so another thread's block is found without walking the TEB list or taking a lock. */
+    if (mach_vm_read_overwrite( mach_task_self(),
+                                (mach_vm_address_t)(uintptr_t)&((struct teb_data *)&((TEB *)teb_addr)->GdiTebBatch)->cpu_data[IOS_TEB_THREAD_DATA_SLOT],
+                                sizeof(td), (mach_vm_address_t)(uintptr_t)&td, &got ) != KERN_SUCCESS
+        || got != sizeof(td) || !td)
+        return 0;
+    got = 0;
+    if (mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(uintptr_t)&td->jmp_buf, sizeof(jb),
+                                (mach_vm_address_t)(uintptr_t)&jb, &got ) != KERN_SUCCESS
+        || got != sizeof(jb) || !jb)
+        return 0;
+    if (said < 16)
+    {
+        said++;
+        dprintf( 2, "[syscall-guard] a guard page at 0x%llx was hit inside a system call with a __TRY (pc=0x%llx teb=0x%llx): "
+                    "declined to bus_handler so the call fails instead of the process ending\n",
+                 (unsigned long long)fault_addr, (unsigned long long)pc, (unsigned long long)teb_addr );
+    }
+    return 1;
+}
+
 static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_state64_t *state,
                                                    arm_neon_state64_t *neon, int have_neon,
                                                    int exception, uintptr_t fault_addr,
@@ -8623,6 +10666,7 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
     extern uint64_t ios_jit_reverse_translate( uint64_t addr, uint64_t *module_base );
 
     uint64_t pc = arm_thread_state64_get_pc( *state );
+    uint64_t redeliv_guest_rip = 0;   /* MADEIRA_FAULT_GUARD_GUEST_RIP (or the vprotect sequence below); 0 unless the switch is on and this is FEX's SIGILL thunk */
     uintptr_t rxb = (uintptr_t)ios_jit_rx_base_global;
     TEB *teb = NULL;
     void *dispatcher;
@@ -8788,6 +10832,19 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                                                       r ? 8 : 0, (unsigned long long)v );
                                     }
                             }
+                            {   /* Is the string this thread reads the program name? setprogname() keeps the
+                                 * pointer it is given. If a caller handed it a buffer on a thread's stack, that
+                                 * stack is unmapped when the thread ends and later readers of the name fault.
+                                 * A line saying "== x0" names that pointer as the cause. Log only. */
+                                uint64_t name = (uint64_t)(uintptr_t)getprogname();
+                                int r, hit = -1;
+                                for (r = 0; r < 8; r++) if (state->__x[r] == name && name) { hit = r; break; }
+                                if (hit >= 0)
+                                    dprintf( 2, "[native-bt] progname ptr=0x%llx == x%d: the faulting string is the program name, "
+                                                "a pointer setprogname() kept into a stack that is gone\n", (unsigned long long)name, hit );
+                                else
+                                    dprintf( 2, "[native-bt] progname ptr=0x%llx is not in x0..x7\n", (unsigned long long)name );
+                            }
                         }
                     }
                     return 0;
@@ -8936,8 +10993,11 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
          * MADEIRA_MACH_ALIGN_FAULT=0 restores the old classification (every
          * data abort here is c0000005) for a same-build A/B; it is read once
          * when the exception server starts, never from this thread. */
-        is_align = ios_mach_align_fault_enabled &&
+        const int force_av = ios_force_write_av;
+        ios_force_write_av = 0;
+        is_align = !force_av && ios_mach_align_fault_enabled &&
                    (esr_ec == 0x24 || esr_ec == 0x25) && (esr & 0x3F) == 0x21;
+        if (force_av) rec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;   /* [lse-fex] */
         if (is_align)
         {
             uint32_t a_insn = 0;
@@ -9022,14 +11082,16 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                 mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)hpc,
                                         sizeof(hinsn), (mach_vm_address_t)&hinsn, &g );
                 {
-                    TEB *t = NtCurrentTeb();
-                    CHPE_V2_CPU_AREA_INFO *ca = t ? t->ChpeV2CpuAreaInfo : NULL;
-                    void *fx = ca ? *(void **)((char *)ca + 0x30) : NULL;
+                    /* ml-erE327: this runs on the wine-x18-exc thread, where NtCurrentTeb() is not the
+                     * faulting thread's TEB; `teb` (picked by stack containment above) is. */
+                    TEB *t = ios_er_safe_reads_on() ? teb : NtCurrentTeb();
+                    CHPE_V2_CPU_AREA_INFO *ca = t ? (CHPE_V2_CPU_AREA_INFO *)(uintptr_t)ios_er_rd64( (uintptr_t)&t->ChpeV2CpuAreaInfo ) : NULL;
+                    void *fx = ca ? (void *)(uintptr_t)ios_er_rd64( (uintptr_t)ca + 0x30 ) : NULL;   /* ml-erE191 */
                     if (fx)
                     {
                         const uint64_t *gr = &((const uint64_t *)fx)[0x20 / 8];
-                        rcx = gr[1];   /* RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,R8.. */
-                        r8  = gr[8];
+                        rcx = ios_er_rd64( (uintptr_t)&gr[1] );   /* RAX,RCX,RDX,RBX,RSP,RBP,RSI,RDI,R8.. */
+                        r8  = ios_er_rd64( (uintptr_t)&gr[8] );
                         have_regs = 1;
                         rcx8_ok = (mach_vm_read_overwrite( mach_task_self(),
                                        (mach_vm_address_t)(rcx + 8), sizeof(rcx8),
@@ -9132,7 +11194,13 @@ static int ios_mach_deliver_guest_exception_inner( thread_t thread, arm_thread_s
                 }
                 return 2;
             }
-            if (st != STATUS_ACCESS_VIOLATION) goto dispatch;
+            if (st != STATUS_ACCESS_VIOLATION)
+            {
+                /* [syscall-guard] a guard page hit by a system call's own __TRY goes to bus_handler, not the guest */
+                if (ios_mach_guard_in_syscall_try( pc, rxb, ios_jit_pool_size_global, (uintptr_t)teb, st, fault_addr ))
+                    return 0;
+                goto dispatch;
+            }
         }
     }
 
@@ -9221,6 +11289,9 @@ dispatch:
     PC_sig(&uc) = (ULONG_PTR)dispatcher;
     REGn_sig(18, &uc) = thread_teb;
 
+    /* the fault's guest identity, read before state becomes the dispatcher context (MADEIRA_FAULT_GUARD_GUEST_RIP). */
+    if (rec.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && ios_fault_guard_guest_on())
+        redeliv_guest_rip = ios_fault_guest_rip( state, pc );
     *state = mc.__ss;
     ios_note_guest_delivery( (uint64_t)thread );   /* restarts [fault-stuck] */
 
@@ -9256,6 +11327,28 @@ dispatch:
      * progress. */
     if (!is_align)
     {
+        /* A protection change between two deliveries (FEX's self-modifying-code cycle:
+         * unprotect, recompile, protect again) is real progress. Tag redeliv_guest_rip with
+         * the protection sequence number so the consecutive counter below starts a new run.
+         * MADEIRA_REDELIV_VPROTECT=0 restores the old counting. */
+        extern volatile unsigned long long ios_vprotect_seq;
+        static int redeliv_vprotect = -1;
+        static uint64_t redeliv_vp_seq[16];
+        if (redeliv_vprotect < 0)
+        {
+            const char *e = getenv( "MADEIRA_REDELIV_VPROTECT" );
+            redeliv_vprotect = !(e && e[0] == '0');
+        }
+        if (redeliv_vprotect)
+        {
+            int vp_slot = (int)(((uint64_t)thread * 0x9E3779B97F4A7C15ull) >> 60);
+            uint64_t cur_vp_seq = ios_vprotect_seq;
+            if (redeliv_vp_seq[vp_slot] != cur_vp_seq)
+            {
+                redeliv_vp_seq[vp_slot] = cur_vp_seq;
+                if (!redeliv_guest_rip) redeliv_guest_rip = cur_vp_seq ? cur_vp_seq : 1;
+            }
+        }
         /* Count CONSECUTIVE identical deliveries per thread, not lifetime hits
          * of a (thread,pc,addr) key. Slots used to be chosen by the key itself,
          * so a fault that recurs once per frame with real progress in between
@@ -9266,20 +11359,33 @@ dispatch:
          * ~35 s and this guard killed a healthy game. A real storm refaults the
          * same instruction back to back on one thread, so the slot is chosen by
          * thread and any other fault on that thread restarts the run. */
-        static struct { uint64_t thread, key; uint32_t n; } redeliv[16];
+        static struct { uint64_t thread, key; uint32_t n; uint64_t t0, p0; } redeliv[16];   /* t0, p0: MADEIRA_FAULT_GUARD_RATE */
+        static uint64_t redeliv_rip[16];   /* MADEIRA_FAULT_GUARD_GUEST_RIP / MADEIRA_REDELIV_VPROTECT: the run's guest RIP at FEX's SIGILL thunk; 0 when off */
         static volatile int ios_redeliv_terminating;
         uint64_t rkey = ((uint64_t)thread << 48) ^ pc ^ ((uint64_t)fault_addr << 1);
         int rslot = (int)(((uint64_t)thread * 0x9E3779B97F4A7C15ull) >> 60);
-        if (redeliv[rslot].thread != (uint64_t)thread || redeliv[rslot].key != rkey)
+        /* A different guest instruction at the shared thunk starts a new run; for every other fault redeliv_guest_rip is 0 as before. */
+        if (redeliv[rslot].thread != (uint64_t)thread || redeliv[rslot].key != rkey || redeliv_rip[rslot] != redeliv_guest_rip)
         {
             redeliv[rslot].thread = (uint64_t)thread;
             redeliv[rslot].key = rkey;
+            redeliv_rip[rslot] = redeliv_guest_rip;
             redeliv[rslot].n = 1;
+            if (ios_fault_guard_rate_on()) ios_fgr_run_begin( &redeliv[rslot].t0, &redeliv[rslot].p0 );   /* MADEIRA_FAULT_GUARD_RATE */
         }
         else if (++redeliv[rslot].n == 256)
-            dprintf( 2, "[redeliv] 256 identical redeliveries pc=0x%llx addr=0x%llx — storm forming rev=ml461\n",
-                     (unsigned long long)pc, (unsigned long long)fault_addr );
-        else if (redeliv[rslot].n >= 2000 && !ios_redeliv_terminating)
+        {
+            if (!ios_fault_guard_rate_on() || ios_fgr_say_256())
+                dprintf( 2, "[redeliv] 256 identical redeliveries pc=0x%llx addr=0x%llx — storm forming rev=ml461\n",
+                         (unsigned long long)pc, (unsigned long long)fault_addr );
+            if (redeliv_guest_rip)   /* MADEIRA_FAULT_GUARD_GUEST_RIP */
+                dprintf( 2, "[redeliv] guest_rip=0x%llx at FEX's SIGILL thunk: MADEIRA_FAULT_GUARD_GUEST_RIP counts the same guest instruction only\n",
+                         (unsigned long long)redeliv_guest_rip );
+            ios_smc_loop_diag( thread, pc, fault_addr, rec.ExceptionCode );   /* one-shot [smc-loop], log only */
+        }
+        else if (redeliv[rslot].n >= 2000 && !ios_redeliv_terminating &&
+                 !(ios_fault_guard_rate_on() &&
+                   ios_fgr_run_alive( &redeliv[rslot].n, &redeliv[rslot].t0, &redeliv[rslot].p0, pc, fault_addr )))   /* MADEIRA_FAULT_GUARD_RATE */
         {
             /* ml463: was `== 2000` + exit(76) — one shot, and exit() on iOS is
              * the wine_ios_exit shim which LONGJMPS instead of terminating (the
@@ -9298,6 +11404,8 @@ dispatch:
             unsigned fi;
             dprintf( 2, "[redeliv] 2000 identical redeliveries pc=0x%llx addr=0x%llx — unrecoverable host fault misdelivered to guest rev=ml461\n",
                      (unsigned long long)pc, (unsigned long long)fault_addr );
+            if (redeliv_guest_rip)   /* MADEIRA_FAULT_GUARD_GUEST_RIP */
+                dprintf( 2, "[redeliv] guest_rip=0x%llx: the same guest instruction 2000 times\n", (unsigned long long)redeliv_guest_rip );
             for (fi = 0; fi < sizeof(fregs) / sizeof(fregs[0]); fi++)
             {
                 uint64_t rv = state->__x[fregs[fi]];
@@ -9316,6 +11424,14 @@ dispatch:
                          (unsigned long long)words[2], (unsigned long long)words[3],
                          (unsigned long long)words[4], (unsigned long long)words[5],
                          (unsigned long long)words[6], (unsigned long long)words[7] );
+            }
+            /* a storm in a CHILD Windows process ends that process, not the app (MADEIRA_REDELIV_CHILD_ONLY) */
+            if (ios_storm_end_child_only( thread, thread_teb, pc ))
+            {
+                redeliv[rslot].thread = 0;   /* a new run starts from 1 on whatever thread comes next */
+                redeliv[rslot].n = 0;
+                ios_redeliv_terminating = 0;
+                return 1;   /* the thread is gone: the caller's thread_set_state on it is harmless, as for [zombie] */
             }
             dprintf( 2, "[redeliv] terminating process rev=ml465\n" );
             task_terminate( mach_task_self() );
@@ -9336,9 +11452,9 @@ dispatch:
         static int ovf_logs;
         if (ovf_logs < 8 && ++ovf_logs <= 8)
         {
-            unsigned long long sb = *(unsigned long long *)(thread_teb + 0x8);
-            unsigned long long sl = *(unsigned long long *)(thread_teb + 0x10);
-            unsigned long long da = *(unsigned long long *)(thread_teb + 0x1478);
+            unsigned long long sb = ios_er_rd64( thread_teb + 0x8 );      /* ml-erE189 */
+            unsigned long long sl = ios_er_rd64( thread_teb + 0x10 );
+            unsigned long long da = ios_er_rd64( thread_teb + 0x1478 );
             dprintf( 2, "[stack-ovf] rev=ml424 teb=%p StackBase=0x%llx StackLimit=0x%llx "
                      "DeallocationStack=0x%llx reserve=0x%llx (floor now 0x800000)\n",
                      (void *)thread_teb, sb, sl, da, sb - da );
@@ -9412,6 +11528,34 @@ dispatch:
                                 dprintf( 2, "[stack-ovf]   w%d density: %llx x%d\n",
                                          w, (unsigned long long)uq[k], uqn[k] );
                     }
+                    /* recursion-words (LOG ONLY): one return address filling the window is a
+                     * function calling itself. Print the freshest frames' raw words (the saved
+                     * arguments: the same pointer again = a loop in the game's data, always new
+                     * ones = a list that never ends) and the code before that return address.
+                     * The first two overflows of a run only. */
+                    if (ovf_logs <= 2 && w < 2 && nw >= 48)
+                    {
+                        int k, best = -1;
+                        for (k = 0; k < nuq; k++) if (uqn[k] >= 16 && (best < 0 || uqn[k] > uqn[best])) best = k;
+                        if (best >= 0)
+                        {
+                            static unsigned char code[64];
+                            mach_vm_size_t cgot = 0;
+                            for (k = 0; k < 48; k += 4)
+                                dprintf( 2, "[stack-ovf]   w%d words +%03x: %llx %llx %llx %llx\n", w, k * 8,
+                                         (unsigned long long)ovf_buf[k], (unsigned long long)ovf_buf[k + 1],
+                                         (unsigned long long)ovf_buf[k + 2], (unsigned long long)ovf_buf[k + 3] );
+                            if (w == 0 && mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(uq[best] - 48),
+                                    sizeof(code), (mach_vm_address_t)(uintptr_t)code, &cgot ) == KERN_SUCCESS)
+                            {
+                                char hex[sizeof(code) * 2 + 1];
+                                for (k = 0; k < (int)cgot && k < (int)sizeof(code); k++)
+                                    snprintf( hex + k * 2, 3, "%02x", code[k] );
+                                hex[k * 2] = 0;
+                                dprintf( 2, "[stack-ovf]   code at %llx-48: %s\n", (unsigned long long)uq[best], hex );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9444,6 +11588,7 @@ static int ios_mach_deliver_guest_exception( thread_t thread, arm_thread_state64
     r = ios_mach_deliver_guest_exception_inner( thread, state, neon, have_neon,
                                                 exception, fault_addr, thread_teb );
     ios_in_mach_exc = 0;
+    ios_force_write_av = 0;   /* [lse-fex] */
     return r;
 }
 #endif  /* WINE_IOS */
@@ -9455,7 +11600,7 @@ static int ios_mach_deliver_guest_exception( thread_t thread, arm_thread_state64
 NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2, ULONG_PTR arg3,
                                    PNTAPCFUNC func, NTSTATUS status )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     ULONG64 sp = context ? context->Sp : frame->sp;
     struct apc_stack_layout *stack;
 
@@ -9491,18 +11636,18 @@ NTSTATUS call_user_apc_dispatcher( CONTEXT *context, unsigned int flags, ULONG_P
 /***********************************************************************
  *           call_raise_user_exception_dispatcher
  */
-void call_raise_user_exception_dispatcher(void)
+void call_raise_user_exception_dispatcher( struct thread_data *data )
 {
-    get_syscall_frame()->pc = (UINT64)pKiRaiseUserExceptionDispatcher;
+    get_syscall_frame( data )->pc = (UINT64)pKiRaiseUserExceptionDispatcher;
 }
 
 
 /***********************************************************************
  *           call_user_exception_dispatcher
  */
-NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context )
+NTSTATUS call_user_exception_dispatcher( struct thread_data *data, EXCEPTION_RECORD *rec, CONTEXT *context )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( data );
     struct exc_stack_layout *stack;
     NTSTATUS status;
 
@@ -9529,6 +11674,26 @@ NTSTATUS call_user_exception_dispatcher( EXCEPTION_RECORD *rec, CONTEXT *context
  */
 extern NTSTATUS call_user_mode_callback( ULONG64 user_sp, void **ret_ptr, ULONG *ret_len,
                                          void *func, TEB *teb );
+
+/* [ios-callback-fpcr] Wine bug 60453: call_user_mode_callback packs FPSR into
+ * the LOW half of the saved FPCR word (bfi #0), so user_mode_callback_return
+ * (msr fpcr, x5 / lsr #32 / msr fpsr) loads FPSR bits into FPCR and zero into
+ * FPSR. Upstream packs FPSR into the HIGH half (bfi #32). The asm below reads
+ * this flag; it is set once by ios_callback_fpcr_init() from
+ * MADEIRA_IOS_CALLBACK_FPCR. 0 (default) = stock behaviour. */
+int ios_callback_fpcr_on __attribute__((used, visibility("hidden"))) = 0;
+
+static void ios_callback_fpcr_init(void)
+{
+    static int done;
+    if (!done)
+    {
+        const char *e = getenv( "MADEIRA_IOS_CALLBACK_FPCR" );
+        ios_callback_fpcr_on = (e && e[0] == '1' && !e[1]);
+        if (ios_callback_fpcr_on) dprintf( 2, "[ios-callback-fpcr] on\n" );
+        done = 1;
+    }
+}
 __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp x29, x30, [sp,#-0xd0]!\n\t"
                    __ASM_CFI(".cfi_def_cfa_offset 0xd0\n\t")
@@ -9559,8 +11724,14 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mov x18, x4\n\t"              /* teb */
                    "mrs x1, fpcr\n\t"
                    "mrs x2, fpsr\n\t"
-                   "bfi x1, x2, #0, #32\n\t"
-                   "ldr x2, [x18]\n\t"            /* teb->Tib.ExceptionList */
+                   /* [ios-callback-fpcr] x4/x5 are free here (teb now in x18) */
+                   "adrp x5, " __ASM_NAME("ios_callback_fpcr_on") "@PAGE\n\t"
+                   "ldr w5, [x5, " __ASM_NAME("ios_callback_fpcr_on") "@PAGEOFF]\n\t"
+                   "cbnz w5, 8f\n\t"
+                   "bfi x1, x2, #0, #32\n\t"     /* stock */
+                   "b 9f\n\t"
+                   "8:\tbfi x1, x2, #32, #32\n\t" /* upstream: FPSR in high half */
+                   "9:\tldr x2, [x18]\n\t"       /* teb->Tib.ExceptionList */
                    "stp x1, x2, [x29, #0xb0]\n\t"
 
                    "ldr x7, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
@@ -9674,16 +11845,61 @@ __ASM_GLOBAL_FUNC( user_mode_abort_thread,
 
 
 /***********************************************************************
+ *           ios_kcb_table_fix_enabled  (kcb-table-1, Overwatch 2, 2026-11-29)
+ *
+ * A 64-bit child pseudo-process clones the session PEB.  When the session is
+ * a 32-bit (WoW64) program, the session PEB's KernelCallbackTable is
+ * wow64win's user_callbacks, which only work on a WoW64 thread.  Until the
+ * child's own user32 runs process_attach, a win32u callback (seen: id 15
+ * NtUserLoadImage, right after [win32u-first]) ran wow64win's thunk on the
+ * x64 thread and faulted in libwow64fex BTCpuGetContext (NULL thread state).
+ * loader_ios.c now leaves such a child's table NULL; KeUserModeCallback
+ * refuses a callback while the table is NULL (upstream Wine would jump to
+ * NULL[id]).  Off: env.MADEIRA_KCB_TABLE_FIX = 0 (both parts).
+ */
+int ios_kcb_table_fix_enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0)
+    {
+        const char *e = getenv( "MADEIRA_KCB_TABLE_FIX" );   /* env.MADEIRA_KCB_TABLE_FIX = 0 turns it off */
+        cached = !(e && e[0] == '0' && !e[1]);
+        dprintf( 2, "[kcb-table] rev=kcb-table-1 %s\n",
+                 cached ? "on" : "off (MADEIRA_KCB_TABLE_FIX=0)" );
+    }
+    return cached;
+}
+
+
+/***********************************************************************
  *           KeUserModeCallback
  */
 NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_ptr, ULONG *ret_len )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     ULONG64 sp = (frame->sp - offsetof( struct callback_stack_layout, args_data[len] ) - 16) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)sp;
 
-    if ((char *)ntdll_get_thread_data()->kernel_stack + min_kernel_stack > (char *)&frame)
+    if ((char *)get_kernel_stack( get_thread_data() ) + min_kernel_stack > (char *)&frame)
         return STATUS_STACK_OVERFLOW;
+
+    /* kcb-table-1: no callback table yet (this pseudo-process's user32 has not
+     * run process_attach).  The dispatcher would read KernelCallbackTable[id]
+     * from NULL; fail the callback instead (win32u callers treat a failed
+     * callback as "no result", e.g. LoadImageW returns 0). */
+    if (!NtCurrentTeb()->Peb->KernelCallbackTable && ios_kcb_table_fix_enabled())
+    {
+        static volatile int kcb_refused = 0;
+        if (kcb_refused < 20)
+        {
+            __sync_add_and_fetch( &kcb_refused, 1 );
+            dprintf( 2, "[kcb-table] tid=%04x peb=%p id=%u refused: no callback table yet "
+                     "(user32 not started in this process) rev=kcb-table-1\n",
+                     (unsigned)(ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread,
+                     (void *)NtCurrentTeb()->Peb, id );
+        }
+        return STATUS_NOT_IMPLEMENTED;
+    }
 
     stack->args = stack->args_data;
     stack->len  = len;
@@ -9712,6 +11928,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
                     disp, pKiUserCallbackDispatcher,
                     cross ? "  <-- SESSION THREAD, CHILD DISPATCHER (BUG)" : "");
         }
+        ios_callback_fpcr_init();
         return call_user_mode_callback( sp, ret_ptr, ret_len, disp, NtCurrentTeb() );
     }
 }
@@ -9722,7 +11939,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
  */
 NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status )
 {
-    if (!get_syscall_frame()->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
+    if (!get_syscall_frame( get_thread_data() )->prev_frame) return STATUS_NO_CALLBACK_ACTIVE;
     user_mode_callback_return( ret_ptr, ret_len, status, NtCurrentTeb() );
 }
 
@@ -9734,10 +11951,10 @@ NTSTATUS WINAPI NtCallbackReturn( void *ret_ptr, ULONG ret_len, NTSTATUS status 
  */
 static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec )
 {
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
     DWORD i;
 
-    if (!is_inside_syscall( SP_sig(context) )) return FALSE;
+    if (!is_inside_syscall( get_thread_data(), SP_sig(context) )) return FALSE;
 
     TRACE( "code=%x flags=%x addr=%p pc=%p tid=%04x\n",
            rec->ExceptionCode, rec->ExceptionFlags, rec->ExceptionAddress,
@@ -9770,13 +11987,33 @@ static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec )
           (DWORD64)REGn_sig(28, context), (DWORD64)FP_sig(context),
           (DWORD64)LR_sig(context), (DWORD64)SP_sig(context) );
 
-    if (ntdll_get_thread_data()->jmp_buf)
+#ifdef WINE_IOS
+    /* [syscall-fault-ret] (log only, Brawlhalla 0xDEADC0DE lead, Dec 13): say what a system call that faulted on a
+     * caller's pointer hands back. Windows returns STATUS_ACCESS_VIOLATION (for example NtQueryInformationProcess(
+     * ProcessDebugObjectHandle) with ret_len = 1, which some games test on purpose). Capped at 32 lines. */
+    {
+        static volatile int said;
+        if (said < 32 && __sync_add_and_fetch( &said, 1 ) <= 32)
+        {
+            Dl_info di = { 0 };
+            uintptr_t fpc = (uintptr_t)PC_sig(context);
+            const char *sym = (dladdr( (void *)fpc, &di ) && di.dli_sname) ? di.dli_sname : "?";
+            dprintf( 2, "[syscall-fault-ret] #%d code=%08x addr=%p pc=%p (%s+0x%lx) tid=%04x -> %s\n", said,
+                     (unsigned int)rec->ExceptionCode,
+                     (void *)(uintptr_t)(rec->NumberParameters > 1 ? rec->ExceptionInformation[1] : 0),
+                     (void *)fpc, sym, (unsigned long)(di.dli_saddr ? fpc - (uintptr_t)di.dli_saddr : 0),
+                     (unsigned int)GetCurrentThreadId(),
+                     get_thread_data()->jmp_buf ? "__EXCEPT block of the call" : "status returned to the caller" );
+        }
+    }
+#endif
+    if (get_thread_data()->jmp_buf)
     {
         TRACE( "returning to handler\n" );
-        REGn_sig(0, context) = (ULONG_PTR)ntdll_get_thread_data()->jmp_buf;
+        REGn_sig(0, context) = (ULONG_PTR)get_thread_data()->jmp_buf;
         REGn_sig(1, context) = 1;
         PC_sig(context)      = (ULONG_PTR)longjmp;
-        ntdll_get_thread_data()->jmp_buf = NULL;
+        get_thread_data()->jmp_buf = NULL;
     }
     else
     {
@@ -9808,11 +12045,10 @@ static inline void ios_fixup_x18_for_return( ucontext_t *context )
 
     uintptr_t pc = PC_sig(context);
     uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
-    size_t sz = ios_jit_pool_size_global;
 
     /* madeira-bcd pool-low: FEX code in region C needs x18 back exactly like
      * the pool tail's */
-    if ((rx && pc >= rx && pc < rx + sz) || ios_jit_low_contains( pc ))
+    if ((rx && ios_jit_rx_in_pool( (uintptr_t)pc )) || ios_jit_low_contains( pc ))
     {
         REGn_sig(17, context) = pc;
         PC_sig(context) = (uintptr_t)ios_my_trampoline;
@@ -9827,11 +12063,44 @@ static inline void ios_track_signal( int sig, ucontext_t *context )
     ios_signal_last = sig;
     uintptr_t pc = PC_sig(context);
     uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
-    size_t sz = ios_jit_pool_size_global;
-    if ((rx && pc >= rx && pc < rx + sz) || ios_jit_low_contains( pc ))   /* madeira-bcd pool-low */
+    if ((rx && ios_jit_rx_in_pool( (uintptr_t)pc )) || ios_jit_low_contains( pc ))   /* madeira-bcd pool-low */
         ios_signal_in_pe++;
 }
 
+#endif
+
+
+#ifdef WINE_IOS
+/* [syscall-fault] A protection fault inside a system call that guards itself with __TRY.
+ *
+ * Darwin reports a fault on a mapped PROT_NONE page (a reserved, never-committed page of a Wine view) as SIGBUS. bus_handler
+ * turned it into a guest exception even when the faulting code was a unix-side system call inside __TRY; only segv_handler
+ * asked handle_syscall_fault() for the jmp_buf. The guest exception was then dispatched on the kernel stack, where no guest
+ * frame is inside the stack limits, and the process ended. A program that probes memory the IsBadReadPtr way (for example
+ * NtReadVirtualMemory on a guard page of its own stack) expects the call to fail with a status, not to die.
+ *
+ * When a __TRY is active (the thread's jmp_buf is set) and handle_syscall_fault accepts the fault, return to the __EXCEPT
+ * block exactly as segv_handler does. Everything else goes on as before. One capped line per hit.
+ * MADEIRA_BUS_SYSCALL_FAULT=0 restores the old SIGBUS handling. */
+static int ios_bus_syscall_fault( ucontext_t *ctx, EXCEPTION_RECORD *rec )
+{
+    static volatile int said;
+    static int enabled = -1;
+    uintptr_t pc = (uintptr_t)PC_sig(ctx), lr = (uintptr_t)LR_sig(ctx);
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_BUS_SYSCALL_FAULT" );
+        enabled = !(e && e[0] == '0');
+    }
+    if (!enabled) return 0;
+    if (!NtCurrentTeb() || !get_thread_data()->jmp_buf) return 0;
+    if (!handle_syscall_fault( ctx, rec )) return 0;
+    if (said < 16 && __sync_add_and_fetch( &said, 1 ) <= 16)
+        dprintf( 2, "[syscall-fault] a protection fault (SIGBUS) at %p inside a system call with a __TRY: the call fails (pc=%p lr=%p) "
+                    "instead of the process ending\n",(void *)(uintptr_t)rec->ExceptionInformation[1], (void *)pc, (void *)lr );
+    return 1;
+}
 #endif
 
 
@@ -10380,6 +12649,8 @@ static int ios_fault_is_foreign( const void *pc, const void *addr )
     extern void *ios_jit_rx_base_global;
     extern void *ios_jit_rw_base_global;
     extern size_t ios_jit_pool_size_global;
+    extern int ios_small_map;
+    extern uintptr_t ios_guest_band_lo, ios_guest_band_hi, ios_guest_band_pc_lo;   /* virtual_ios.c, ios26-small-map */
     uintptr_t p = (uintptr_t)pc, a = (uintptr_t)addr, tsd_base = 0;
     uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
     uintptr_t rw = (uintptr_t)ios_jit_rw_base_global;
@@ -10396,7 +12667,7 @@ static int ios_fault_is_foreign( const void *pc, const void *addr )
     if (sz && rx && p >= rx && p < rx + sz) return 0;
     if (sz && rw && p >= rw && p < rw + sz) return 0;
     if (ios_jit_low_contains( p ) || ios_jit_low_rw_contains( p )) return 0;   /* madeira-bcd pool-low */
-    if (p >= 0x7000000000ull && p < 0x8000000000ull) return 0;  /* guest | PA | FEX bands */
+    if (p >= ios_guest_band_pc_lo && p < ios_guest_band_hi) return 0;  /* guest | PA | FEX bands (ios26-small-map: the map's own on a small map) */
 
     /* host code, but touching emulator-managed memory (guard page, pool alias,
      * guest buffer handed to Metal): the repair paths below are still correct */
@@ -10405,7 +12676,19 @@ static int ios_fault_is_foreign( const void *pc, const void *addr )
         if (sz && rx && a >= rx && a < rx + sz) return 0;
         if (sz && rw && a >= rw && a < rw + sz) return 0;
         if (ios_jit_low_contains( a ) || ios_jit_low_rw_contains( a )) return 0;   /* madeira-bcd pool-low */
-        if (a >= 0x7000000000ull && a < 0x8000000000ull) return 0;
+        if (a >= ios_guest_band_lo && a < ios_guest_band_hi) return 0;
+    }
+    if (ios_small_map)
+    {
+        /* ios26-small-map: say which range the declined fault was tested against (capped) */
+        static int said;
+        if (said < 8)
+        {
+            said++;
+            dprintf( 2, "[small-map] declined fault pc=%p addr=%p: outside guest faults [%p,%p) and guest pcs from %p, "
+                        "thread %u has no TEB\n", pc, addr, (void *)ios_guest_band_lo, (void *)ios_guest_band_hi,
+                     (void *)ios_guest_band_pc_lo, (unsigned)pthread_mach_thread_np( pthread_self() ) );
+        }
     }
     return 1;
 }
@@ -10718,6 +13001,318 @@ static void ios_fault_operand_trace( ucontext_t *context, const void *fault_addr
     }
 }
 
+/* ml1291: where a fatal guest fault came from, for code we cannot look at.
+ *
+ * Grounded's browser GPU process (UnrealCEFSubProcess.exe --type=gpu-process) died
+ * in libcef.dll on `cmp [r9], dil` with r9 = 0x30, right after ANGLE and Media
+ * Foundation loaded, with no Wine call logged in between. The game's own libcef.dll
+ * is ~120 MB, so the log has to carry what is needed to read the faulting function
+ * and its callers: for the exact guest RIP and every return address found on the
+ * guest stack, the image (an "MZ"/"PE" header at a 64 KB boundary below it, the
+ * way Wine maps images), the RVA, and the code bytes around it. A return address
+ * only counts when the bytes before it are a CALL (E8 rel32, or FF /2 in its 2, 3,
+ * 6 and 7 byte forms), so stale stack data stays out. Every read goes through Mach,
+ * as the rest of this path does. The first 4 faults that get here are described;
+ * MADEIRA_GUEST_CTX=0 turns it off. */
+static int ios_guest_ctx_read( uint64_t va, void *buf, size_t len )
+{
+    mach_vm_size_t got = 0;
+    if (va < 0x10000) return 0;
+    return mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)va, len,
+                                   (mach_vm_address_t)buf, &got ) == KERN_SUCCESS && got == len;
+}
+
+/* The image containing va (Wine maps images at 64 KB boundaries), or 0. */
+static uint64_t ios_guest_ctx_image( uint64_t va, uint32_t *size )
+{
+    uint64_t a;
+    int n;
+
+    for (a = va & ~0xffffull, n = 0; n < 4096 && a >= 0x10000; a -= 0x10000, n++)
+    {
+        uint8_t mz[2];
+        uint32_t lfanew = 0, sig = 0, soi = 0;
+
+        if (!ios_guest_ctx_read( a, mz, 2 ) || mz[0] != 'M' || mz[1] != 'Z') continue;
+        if (!ios_guest_ctx_read( a + 0x3c, &lfanew, 4 ) || lfanew > 0x1000 - 0x100) continue;
+        if (!ios_guest_ctx_read( a + lfanew, &sig, 4 ) || sig != 0x00004550) continue;
+        if (!ios_guest_ctx_read( a + lfanew + 0x50, &soi, 4 )) continue;   /* SizeOfImage */
+        if (va >= a + soi) return 0;     /* the nearest image below does not cover va */
+        *size = soi;
+        return a;
+    }
+    return 0;
+}
+
+static void ios_guest_ctx_hex( const char *what, uint64_t base, uint64_t from, int len )
+{
+    uint8_t b[32];
+    int off, k;
+
+    for (off = 0; off < len; off += 32)
+    {
+        char hex[32 * 3 + 1];
+        if (!ios_guest_ctx_read( from + off, b, sizeof(b) )) { ERR("  [guest-ctx] %s rva %#llx: unreadable\n", what,
+                                                                  (unsigned long long)(from + off - base) ); break; }
+        for (k = 0; k < 32; k++) snprintf( hex + k * 3, 4, "%02x ", b[k] );
+        ERR("  [guest-ctx] %s rva %#llx: %s\n", what, (unsigned long long)(from + off - base), hex);
+    }
+}
+
+static int ios_guest_ctx_is_call( uint64_t ret )
+{
+    uint8_t c[7];
+
+    if (!ios_guest_ctx_read( ret - 7, c, sizeof(c) )) return 0;
+    if (c[2] == 0xe8) return 1;                                   /* E8 rel32 */
+    if (c[5] == 0xff && (c[6] & 0x38) == 0x10 && (c[6] >> 6) == 3) return 1;   /* FF /2 reg */
+    if (c[4] == 0xff && (c[5] & 0x38) == 0x10 && (c[5] >> 6) == 1) return 1;   /* FF /2 [r+d8] */
+    if (c[1] == 0xff && (c[2] & 0x38) == 0x10 && ((c[2] >> 6) == 2 || (c[2] & 0xc7) == 0x05)) return 1;   /* d32 / rip */
+    if (c[0] == 0xff && (c[1] & 0x38) == 0x10 && (c[1] & 0xc7) == 0x84) return 1;   /* FF /2 [SIB+d32] */
+    if (c[3] == 0xff && (c[4] & 0x38) == 0x10 && (c[4] & 0xc7) == 0x44) return 1;   /* FF /2 [SIB+d8] */
+    return 0;
+}
+
+static int ios_tls_probe_on_sig( void );   /* ml-tls-probe, below */
+
+/* rsp is the live SRA RSP (x23); gregs_rsp, the saved one, is used when it cannot be read. */
+static void ios_guest_fault_context( uint64_t rip, uint64_t rsp, uint64_t gregs_rsp )
+{
+    static int count = -1;
+    uint64_t stack[256], base;
+    uint32_t size = 0;
+    int i, found = 0;
+
+    if (count < 0)
+    {
+        const char *e = getenv( "MADEIRA_GUEST_CTX" );
+        count = (e && *e == '0') ? 4 : 0;
+    }
+    if (count >= 4) return;
+    count++;
+
+    base = ios_guest_ctx_image( rip, &size );
+    ERR("  [guest-ctx] ml1291 rip=%p image=%p size=%#x rva=%#llx rsp=%p\n", (void *)rip, (void *)base, size,
+        base ? (unsigned long long)(rip - base) : 0ull, (void *)rsp);
+    if (base) ios_guest_ctx_hex( "rip", base, rip - 0x180, 0x200 );
+
+    if (!ios_guest_ctx_read( rsp, stack, sizeof(stack) ))
+    {
+        if (gregs_rsp == rsp || !ios_guest_ctx_read( gregs_rsp, stack, sizeof(stack) )) return;
+        ERR("  [guest-ctx] live rsp unreadable, using saved rsp=%p\n", (void *)gregs_rsp);
+    }
+    for (i = 0; i < 256 && found < 16; i++)
+    {
+        uint64_t q = stack[i], b;
+        uint32_t sz = 0;
+
+        if (q < 0x10000 || q >= 0x8000000000ull) continue;
+        if (!ios_guest_ctx_is_call( q ) || !(b = ios_guest_ctx_image( q, &sz ))) continue;
+        found++;
+        ERR("  [guest-ctx] ret #%d [rsp+%#x]=%p image=%p rva=%#llx\n", found, i * 8, (void *)q, (void *)b,
+            (unsigned long long)(q - b));
+        /* ml-tls-probe: the first two callers get 0x200 bytes before the return
+         * address (Raft: where r13 comes from before mono+0x201848's
+         * lea rcx,[r13+0x10]); MADEIRA_TLS_PROBE=0 keeps the old 0x60. */
+        /* ml-tls-probe-3: the second caller gets 0x400 (Raft 0.2.98: mono+0x14087d's
+         * chunk starts after 0x140844, so 0x200 did not show where rbx is set). */
+        if (found == 2 && ios_tls_probe_on_sig()) ios_guest_ctx_hex( "ret", b, q - 0x400, 0x420 );
+        else if (found <= 2 && ios_tls_probe_on_sig()) ios_guest_ctx_hex( "ret", b, q - 0x200, 0x220 );
+        else ios_guest_ctx_hex( "ret", b, q - 0x60, 0x80 );
+    }
+    /* ml-tls-probe-4 (Raft 0.2.99): probe 3 showed Mono's own TLS slot is populated for the faulting thread
+     * (implicit[5]+0x28 non-null), so TLS is not the null. The null is rbx = [r15+0x18] loaded at mono+0x14067c
+     * and passed as the wait object to mono+0x201750; r15 is the caller's value, saved in 0x201750's frame at
+     * [fault rsp+0x80] (r14 +0x88, r13 +0x90, r12 +0x98, rdi +0xa0). Log the first 0x30 stack qwords and 0x60
+     * bytes behind each of those saved registers that is a user pointer. Same switch (MADEIRA_TLS_PROBE=0). */
+    if (ios_tls_probe_on_sig())
+    {
+        char line[6 * 20 + 1];
+        int len = 0;
+
+        for (i = 0; i < 0x30; i++)
+        {
+            len += snprintf( line + len, sizeof(line) - len, " %llx", (unsigned long long)stack[i] );
+            if (i % 6 == 5 || i == 0x2f) { ERR("  [tls-probe-4] stack[+%#x]%s\n", (i / 6) * 0x30, line); len = 0; }
+        }
+        for (i = 0x10; i < 0x15; i++)
+        {
+            uint64_t q = stack[i];
+            if (q < 0x10000 || q >= 0x8000000000ull) continue;
+            ERR("  [tls-probe-4] saved reg at rsp+%#x = %p\n", i * 8, (void *)q);
+            ios_guest_ctx_hex( "saved", 0, q, 0x60 );
+        }
+    }
+}
+
+/* ml-tls-probe: the faulting thread's TLS slots at a fatal guest fault (TEB in x18;
+ * x64 layout: TlsSlots[64] at +0x1480, TlsExpansionSlots pointer at +0x1780, the
+ * offsets Raft's Mono reads just before its crash). Non-zero entries only, read
+ * through Mach. The first 4 faults. LOG ONLY. Off: MADEIRA_TLS_PROBE=0. */
+static int ios_tls_probe_on_sig( void )
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_TLS_PROBE" );
+        on = (e && *e == '0') ? 0 : 1;
+    }
+    return on;
+}
+
+static void ios_tls_probe_dump( uint64_t teb )
+{
+    static int count;
+    uint64_t slots[64], exp_ptr = 0, exp[256];   /* 2.5 KB: this runs on the signal stack */
+    uint32_t tid = 0;
+    char line[8 * 32 + 1];
+    int i, len, shown;
+
+    if (!ios_tls_probe_on_sig() || count >= 4 || !teb) return;
+    count++;
+    if (!ios_guest_ctx_read( teb + 0x1480, slots, sizeof(slots) ))
+    {
+        ERR("  [tls-probe] teb=%p TlsSlots unreadable rev=ml-tls-probe\n", (void *)teb);
+        return;
+    }
+    ios_guest_ctx_read( teb + 0x1780, &exp_ptr, sizeof(exp_ptr) );
+    ios_guest_ctx_read( teb + 0x48, &tid, sizeof(tid) );   /* ClientId.UniqueThread */
+    ERR("  [tls-probe] teb=%p tid=%04x TlsExpansionSlots=%p rev=ml-tls-probe\n", (void *)teb,
+        (unsigned)tid, (void *)exp_ptr);
+    for (i = 0, len = 0, shown = 0; i < 64; i++)
+    {
+        if (!slots[i]) continue;
+        len += snprintf( line + len, sizeof(line) - len, " [%d]=%p", i, (void *)slots[i] );
+        if (++shown % 6 == 0) { ERR("  [tls-probe]   slots%s\n", line); len = 0; }
+    }
+    if (len) ERR("  [tls-probe]   slots%s\n", line);
+    /* ml-tls-probe-3 (Raft 0.2.98): no TlsFree ran before the crash (0 "clear" lines), and
+     * Mono reads its OWN implicit TLS: gs:0x58 = ThreadLocalStoragePointer, index at
+     * mono+0x7574cc, field +0x28 (mono+0x201720). So log that vector (32 entries, as
+     * alloc_thread_tls makes it) and the first 0x40 bytes of each block. */
+    {
+        uint64_t vec_ptr = 0, vec[32], blk[8];
+        if (ios_guest_ctx_read( teb + 0x58, &vec_ptr, sizeof(vec_ptr) ) && vec_ptr
+            && ios_guest_ctx_read( vec_ptr, vec, sizeof(vec) ))
+        {
+            ERR("  [tls-probe] ThreadLocalStoragePointer=%p rev=ml-tls-probe-3\n", (void *)vec_ptr);
+            for (i = 0; i < 32; i++)
+            {
+                if (!vec[i]) continue;
+                if (ios_guest_ctx_read( vec[i], blk, sizeof(blk) ))
+                    ERR("  [tls-probe]   implicit[%d]=%p: %llx %llx %llx %llx %llx %llx %llx %llx\n", i, (void *)vec[i],
+                        (unsigned long long)blk[0], (unsigned long long)blk[1], (unsigned long long)blk[2],
+                        (unsigned long long)blk[3], (unsigned long long)blk[4], (unsigned long long)blk[5],
+                        (unsigned long long)blk[6], (unsigned long long)blk[7]);
+                else ERR("  [tls-probe]   implicit[%d]=%p (unreadable)\n", i, (void *)vec[i]);
+            }
+        }
+        else ERR("  [tls-probe] ThreadLocalStoragePointer=%p (vector unreadable) rev=ml-tls-probe-3\n", (void *)vec_ptr);
+    }
+    if (!exp_ptr || !ios_guest_ctx_read( exp_ptr, exp, sizeof(exp) )) return;
+    for (i = 0, len = 0, shown = 0; i < 256; i++)
+    {
+        if (!exp[i]) continue;
+        len += snprintf( line + len, sizeof(line) - len, " [%d]=%p", 64 + i, (void *)exp[i] );
+        if (++shown % 6 == 0) { ERR("  [tls-probe]   expansion%s\n", line); len = 0; }
+    }
+    if (len) ERR("  [tls-probe]   expansion%s\n", line);
+}
+
+/* guest-regmem: what the registers of a guest fault point to, for the re9.exe wall.
+ *
+ * Resident Evil Requiem (re9.exe, 188 iPhone, 3 of 3 runs that got past the pool wall,
+ * and the 187 run) dies at re9.exe+0x53f492e, `mov rcx,[rcx+rdx*8]` with rcx = 0 and
+ * rdx = 0xb/0x3 ("AV READ of 58" / "AV READ of 18"): an inlined hash-map lookup whose
+ * bucket array pointer ([map+0x30]) is NULL while the bucket count ([map+0x10]) is not.
+ * [guest-ctx] already prints the code; this prints the DATA: 0x180 bytes behind each
+ * guest register that holds a user-space pointer, and one level further for rax and
+ * r14 (every readable pointer found in their first 0x120 bytes, 0x40 bytes each), so the
+ * map object, its owner and the neighbouring objects are in the log.
+ * OFF by default: env.MADEIRA_GUEST_REGMEM = 1 turns it on. Only a fault whose guest rip
+ * is inside a PE image is described (the JIT-area faults every run has are skipped), and
+ * only the first 2 such faults. Every read goes through Mach (ios_guest_ctx_read), which
+ * only reads; nothing is written or changed. */
+static void ios_guest_regmem_dump( const char *name, uint64_t addr, int len )
+{
+    uint8_t b[32];
+    int off, k;
+
+    for (off = 0; off < len; off += 32)
+    {
+        char hex[32 * 3 + 1];
+        if (!ios_guest_ctx_read( addr + off, b, sizeof(b) )) { if (!off) ERR("  [guest-regmem] %s=%p unreadable\n", name, (void *)addr); break; }
+        for (k = 0; k < 32; k++) snprintf( hex + k * 3, 4, "%02x ", b[k] );
+        ERR("  [guest-regmem] %s=%p +%#x: %s\n", name, (void *)addr, off, hex);
+    }
+}
+
+static void ios_guest_regmem( ucontext_t *context, uint64_t xrip )
+{
+    static int count = -1;
+    /* live SRA registers: x0 rcx, x1 rdx, x2 r8, x3 r9, x4 r10, x5 r11, x8 rax,
+     * x19 r12, x20 r13, x21 r14, x22 r15, x25 rsi, x26 rdi, x27 rbx, x29 rbp */
+    static const struct { const char *name; int reg; } map[] = {
+        { "rax", 8 }, { "rcx", 0 }, { "rdx", 1 }, { "rbx", 27 }, { "rbp", 29 }, { "rsi", 25 }, { "rdi", 26 },
+        { "r8", 2 }, { "r9", 3 }, { "r10", 4 }, { "r11", 5 }, { "r12", 19 }, { "r13", 20 }, { "r14", 21 }, { "r15", 22 },
+    };
+    uint32_t size = 0;
+    uint64_t img;
+    unsigned i, j, k, third = 0;
+
+    if (count < 0)
+    {
+        const char *e = getenv( "MADEIRA_GUEST_REGMEM" );
+        count = (e && *e == '1') ? 0 : 2;
+    }
+    if (count >= 2) return;
+    if (!(img = ios_guest_ctx_image( xrip, &size ))) return;
+    count++;
+    ERR("  [guest-regmem] rip=%p (first %d of 2; MADEIRA_GUEST_REGMEM=1 is on; rev 2)\n", (void *)xrip, count);
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+    {
+        uint64_t v = (uint64_t)REGn_sig( map[i].reg, context );
+        uint8_t first[0x120];
+
+        if (v < 0x100000 || v >= 0x8000000000ull) continue;
+        ios_guest_regmem_dump( map[i].name, v, 0x180 );
+        if (map[i].reg != 8 && map[i].reg != 21) continue;      /* second level for rax and r14 only */
+        if (!ios_guest_ctx_read( v, first, sizeof(first) )) continue;
+        for (j = 0; j < sizeof(first) / 8; j++)
+        {
+            uint64_t q = ((uint64_t *)first)[j];
+            char nm[24];
+
+            if (q < 0x100000 || q >= 0x8000000000ull || q == v) continue;
+            snprintf( nm, sizeof(nm), "%s[+%#x]", map[i].name, j * 8 );
+            ios_guest_regmem_dump( nm, q, 0x40 );
+            /* guest-regmem rev 2: a third level for r14. re9.exe+0x53f492e reads the
+             * map at [[r14+0x108]+8] (+0x10 count, +0x30 buckets); rev 1 stopped one
+             * level short of it. For every r14 member, the pointers in its first 0x20
+             * bytes (skipping ones into the faulting image, i.e. vtables) get 0x40
+             * bytes each; at most 24 such dumps per fault. */
+            if (map[i].reg == 21)
+            {
+                uint64_t sub[4];
+
+                if (!ios_guest_ctx_read( q, sub, sizeof(sub) )) continue;
+                for (k = 0; k < 4 && third < 24; k++)
+                {
+                    uint64_t p = sub[k];
+                    char nm3[40];
+
+                    if (p < 0x100000 || p >= 0x8000000000ull || p == q || p == v) continue;
+                    if (p >= img && p < img + size) continue;
+                    snprintf( nm3, sizeof(nm3), "%s[+%#x][+%#x]", map[i].name, j * 8, k * 8 );
+                    ios_guest_regmem_dump( nm3, p, 0x40 );
+                    third++;
+                }
+            }
+        }
+    }
+}
+
+
 static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 {
     EXCEPTION_RECORD rec = { 0 };
@@ -10891,7 +13486,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             && ios_teb_for_signals != 0)
         {
             uintptr_t fa = (uintptr_t)siginfo->si_addr;
-            uint32_t insn = *(uint32_t *)pc;
+            uint32_t insn = ios_er_rd32( (uintptr_t)pc );   /* ml-erE190 */
 
             if (((insn >> 5) & 31) == 28 && fa < 0x10000)
             {
@@ -10938,7 +13533,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 
         {
             uintptr_t f_addr = (uintptr_t)siginfo->si_addr;
-            uint32_t f_insn = ((uintptr_t)pc >= 0x100000000ULL) ? *(uint32_t *)pc : 0;
+            uint32_t f_insn = ((uintptr_t)pc >= 0x100000000ULL) ? ios_er_rd32( (uintptr_t)pc ) : 0;   /* ml-erE190 */
             int f_rn = (f_insn >> 5) & 31;
             static int ios_x18_decline_reports;
 
@@ -10952,7 +13547,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                 ios_x18_decline_reports++;
                 for (k = -16; k <= 4 && n < (int)sizeof(buf) - 16; k++)
                     n += snprintf( buf + n, sizeof(buf) - n, "%s%08x",
-                                   (k == -16) ? " [" : " ", w[k] );
+                                   (k == -16) ? " [" : " ", ios_er_rd32( (uintptr_t)(w + k) ) );   /* ml-erE190 */
                 snprintf( buf + n, sizeof(buf) - n, "]" );
                 ERR("[x18-decline] #%d pc=%p fault_addr=0x%lx insn=%08x rn=%d "
                     "xRn=%p (rn_val==fault_addr? %d) x18=0 teb=%p\n",
@@ -11309,6 +13904,9 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                                     (void*)bb, (void*)xrip, xb[0],xb[1],xb[2],xb[3],xb[4],xb[5],xb[6],xb[7],xb[8],xb[9],xb[10],xb[11],xb[12],xb[13],xb[14],xb[15]);
                             else
                                 ERR("  [guest-exact] ml885 block=%p rip=%p (bytes unreadable)\n", (void*)bb, (void*)xrip);
+                            ios_guest_fault_context( xrip, REGn_sig(23, context), cs[5] );   /* ml1291 */
+                            ios_guest_regmem( context, xrip );   /* guest-regmem: off unless MADEIRA_GUEST_REGMEM=1 */
+                            ios_tls_probe_dump( REGn_sig(18, context) );   /* ml-tls-probe */
                         }
                         else ERR("  [guest-exact] ml885 block=%p unresolved: %s\n", (void*)bb, why);
                     }
@@ -11685,7 +14283,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                  * register held the BR target at the time of the branch. */
                 if (lr_val >= 0x100000004ULL)
                 {
-                    uint32_t branch_insn = *(uint32_t*)(lr_val - 4);
+                    uint32_t branch_insn = ios_er_rd32( lr_val - 4 );   /* ml-erE190 */
                     ERR("  branch@(lr-4)=%08x", branch_insn);
                     /* BR/BLR encoding: D61F0xxx (BR) or D63F0xxx (BLR) where
                      * bits 9:5 = Rn. */
@@ -11898,15 +14496,75 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     {
         static uintptr_t last_fault_pc = 0;
         static int fault_repeat_count = 0;
+        static uintptr_t last_fault_addr = 0;   /* ml-erE035 */
+        static unsigned last_fault_seq = 0;     /* ml-erE035 */
         uintptr_t this_pc = PC_sig(context);
-        if (this_pc == last_fault_pc)
+        /* [segv-loop] MADEIRA_FAULT_GUARD_RATE=1: the run is counted per thread (the statics above are shared by all threads, so
+         * five repeats can come from five different threads) and only counts as a loop when its five repeats lie
+         * within IOS_FGR_BSD_RUN_NS of the first. Unset, the pointers are the statics and nothing else changes. */
+        uintptr_t *lastp = &last_fault_pc;
+        int *cntp = &fault_repeat_count;
+        uintptr_t *addrp = &last_fault_addr;   /* ml-erE035 */
+        unsigned *seqp = &last_fault_seq;      /* ml-erE035 */
+        int fault_restart = 0;                 /* ml-erE035: this fault begins a new run */
+        struct ios_fgr_bsd_slot *fgr_slot = NULL;
+        uint64_t fgr_now = 0;
+        if (ios_fault_guard_rate_on())
         {
-            fault_repeat_count++;
+            fgr_slot = ios_fgr_bsd_slot_get();
+            lastp = &fgr_slot->pc;
+            cntp = &fgr_slot->n;
+            addrp = &fgr_slot->addr;   /* ml-erE035 */
+            seqp = &fgr_slot->seq;
+            fgr_now = ios_fgr_now_ns();
+            if (this_pc == *lastp && *cntp > 0 && fgr_now - fgr_slot->t0 > IOS_FGR_BSD_RUN_NS)
+            {
+                static volatile int slow_said;
+                if (__sync_add_and_fetch( &slow_said, 1 ) <= 3)
+                    dprintf( 2, "[segv-loop] MADEIRA_FAULT_GUARD_RATE pc=%p addr=%p: %d repeats took %llu ms, not a storm; "
+                                "the run starts over and nothing is skipped\n",
+                             (void*)this_pc, siginfo->si_addr, *cntp, (unsigned long long)((fgr_now - fgr_slot->t0) / 1000000ull) );
+                *lastp = 0;
+                *cntp = 0;
+            }
+        }
+        else if (ios_segv_loop_same_thread_on())
+        {
+            /* [segv-loop-thread]: per-thread run, no time window (see ios_segv_loop_same_thread_on) */
+            struct ios_fgr_bsd_slot *st = ios_fgr_bsd_slot_get();
+            lastp = &st->pc;
+            cntp = &st->n;
+            addrp = &st->addr;   /* ml-erE035 */
+            seqp = &st->seq;
+        }
+        if (ios_segv_loop_addr_on())
+        {
+            /* ml-erE035 [segv-loop-addr]: another fault address, or an exception delivered to this thread's guest
+             * since its last fault (setup_raise_exception bumps ios_guest_deliv_seq), is progress: start a new run. */
+            const uintptr_t this_addr = (uintptr_t)siginfo->si_addr;
+            const unsigned dseq = __atomic_load_n( &ios_guest_deliv_seq[ios_fault_slot(
+                                      (uint64_t)pthread_mach_thread_np( pthread_self() ) )], __ATOMIC_ACQUIRE );
+            if (this_pc == *lastp && (*addrp != this_addr || *seqp != dseq))
+            {
+                static volatile int addr_said;
+                if (__sync_add_and_fetch( &addr_said, 1 ) <= 4)   /* first 4 only */
+                    dprintf( 2, "[segv-loop-addr] ml-erE035 pc=%p addr=%p: %s since the last fault at this pc, the run "
+                                "starts over (MADEIRA_SEGV_LOOP_ADDR = 0 restores the pc-only count)\n",
+                             (void *)this_pc, (void *)this_addr,
+                             *addrp != this_addr ? "new fault address" : "exception delivered" );
+                fault_restart = 1;
+            }
+            *addrp = this_addr;
+            *seqp = dseq;
+        }
+        if (this_pc == *lastp && !fault_restart)
+        {
+            (*cntp)++;
             static unsigned long loop_storm;
-            if (fault_repeat_count == 3 && ios_sig_storm_gate( &loop_storm ))
+            if (*cntp == 3 && ios_sig_storm_gate( &loop_storm ))
             {
                 ERR("SEGV LOOP DETECTED: pc=%p addr=%p repeated %d times, dumping TEB+PEB\n",
-                    (void*)this_pc, siginfo->si_addr, fault_repeat_count);
+                    (void*)this_pc, siginfo->si_addr, *cntp);
                 /* Dump TEB */
                 if (ios_teb_for_signals)
                 {
@@ -11951,23 +14609,24 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                     }
                 }
             }
-            if (fault_repeat_count >= 5)
+            if (*cntp >= 5)
             {
                 ERR("SEGV LOOP FATAL: pc=%p addr=%p after %d repeats, forcing thread exit\n",
-                    (void*)this_pc, siginfo->si_addr, fault_repeat_count);
+                    (void*)this_pc, siginfo->si_addr, *cntp);
                 /* Skip the faulting instruction and set return value to indicate failure */
                 PC_sig(context) = PC_sig(context) + 4;
                 REGn_sig(0, context) = 0xDEAD0001;
                 ios_fixup_x18_for_return( context );
-                last_fault_pc = 0;
-                fault_repeat_count = 0;
+                *lastp = 0;
+                *cntp = 0;
                 return;
             }
         }
         else
         {
-            last_fault_pc = this_pc;
-            fault_repeat_count = 1;
+            *lastp = this_pc;
+            *cntp = 1;
+            if (fgr_slot) fgr_slot->t0 = fgr_now;
         }
     }
 #endif
@@ -11983,14 +14642,13 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         extern size_t ios_jit_pool_size_global;
         uintptr_t sg_pc = (uintptr_t)PC_sig(context);
         uintptr_t sg_rx = (uintptr_t)ios_jit_rx_base_global;
-        size_t sg_sz = ios_jit_pool_size_global;
 
         /* ml939: only for a NON-pool PC. A pool PC has to resume through the
          * x18 trampoline, which clobbers x17 = FEX's callret stack pointer, so
          * servicing it here would trade a clean fault for silent FEX-state
          * corruption -- measured in ml938. Those come through the Mach handler
          * instead, which sets thread state directly. */
-        if (!(sg_rx && sg_pc >= sg_rx && sg_pc < sg_rx + sg_sz) &&
+        if (!(sg_rx && ios_jit_rx_in_pool( (uintptr_t)sg_pc )) &&   /* pool-pair-below */
             !ios_jit_low_contains( sg_pc ) &&   /* madeira-bcd pool-low: region C is a pool PC too */
             ios_subfloor_service( context, siginfo->si_addr, "segv", ios_jit_current_peb() ))
         {
@@ -12000,7 +14658,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         }
     }
 #endif
-    if (!virtual_handle_fault( &rec, (void *)SP_sig(context) ))
+    if (!virtual_handle_fault( get_thread_data(), &rec, (void *)SP_sig(context) ))
     {
 #ifdef WINE_IOS
         ERR("virtual_handle_fault HANDLED addr=%p\n", siginfo->si_addr);
@@ -12089,10 +14747,14 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     EXCEPTION_RECORD rec = { EXCEPTION_ILLEGAL_INSTRUCTION };
     ucontext_t *context = sigcontext;
 #ifdef WINE_IOS
+    /* [emulate-mrs] the same emulation when the fault arrives as SIGILL (no Mach exception port on this thread). */
+    if (ios_emulate_mrs( &context->uc_mcontext->__ss )) return;
     const int ill_dbg_ok = ios_make_wine_logging_safe();  /* ml375: before any ERR */
     ios_track_signal( signal, context );
-    if (ill_dbg_ok) ERR("ILL at pc=%p\n", (void*)PC_sig(context));
-    else dprintf( 2, "ILL at pc=%p (no TEB — wine logging unsafe)\n", (void*)PC_sig(context) );
+    const int ill_report = ios_ill_diag_admit( &context->uc_mcontext->__ss, PC_sig(context) );   /* [ill-log] MADEIRA_RECOVERY_LOG_SAMPLE */
+    if (ill_report && ill_dbg_ok) ERR("ILL at pc=%p\n", (void*)PC_sig(context));
+    else if (ill_report) dprintf( 2, "ILL at pc=%p (no TEB — wine logging unsafe)\n", (void*)PC_sig(context) );
+    if (ill_report)
     {
         /* iOS-Madeira diagnostic: when we ILL on a zero/empty page, dump full
          * register state + walk back FP chain to find who BR'd here. */
@@ -12686,6 +15348,41 @@ static unsigned long long ios_subfloor_hits;
 static unsigned long long ios_subfloor_unknown;
 static unsigned long long ios_subfloor_refused;   /* ml956: backing inaccessible */
 
+/* ml2240: the floor is not 4GB but a slide above it (0x102454000, 0x104638000
+ * measured), so [4GB, floor) is outside the map as well. An image based there (an
+ * old x64 linker's default 0x100000000: log 115, a DirectX redistributable's x64
+ * helper, 64 KB, relocations stripped) was mapped high and ntdll refused it with
+ * c0000018. Such a window is allowed when a fixed allocation at its first and at its
+ * last page both answer KERN_INVALID_ADDRESS: the whole range is then outside the
+ * map and no other handler can own a fault in it, the same argument as below 4GB.
+ * ios_subfloor_ceiling is the end of the highest window, the translate fast path's
+ * bound. MADEIRA_SUBFLOOR_HIGH=0 restores the 4GB limit. */
+#define IOS_SUBFLOOR_HIGH_MAX 0x200000000ull
+static uint64_t ios_subfloor_ceiling = IOS_SUBFLOOR_FLOOR;
+
+static int ios_subfloor_high_probe( mach_vm_address_t addr, mach_vm_size_t size )
+{
+    mach_vm_address_t a = addr;
+    kern_return_t kr = mach_vm_allocate( mach_task_self(), &a, size, VM_FLAGS_FIXED );
+
+    if (kr == KERN_SUCCESS) mach_vm_deallocate( mach_task_self(), a, size );
+    return kr == KERN_INVALID_ADDRESS;
+}
+
+int ios_subfloor_high_ok( unsigned long long base, unsigned long long size );
+int ios_subfloor_high_ok( unsigned long long base, unsigned long long size )
+{
+    static int enabled = -1;
+    const unsigned long long page = 0x4000;
+    unsigned long long end = base + ((size + page - 1) & ~(page - 1));
+
+    if (enabled < 0) { const char *e = getenv( "MADEIRA_SUBFLOOR_HIGH" ); enabled = !(e && e[0] == '0'); }
+    if (!enabled || base < IOS_SUBFLOOR_FLOOR || !size || (base & (page - 1)) || end <= base ||
+        end > IOS_SUBFLOOR_HIGH_MAX)
+        return 0;
+    return ios_subfloor_high_probe( base, page ) && ios_subfloor_high_probe( end - page, page );
+}
+
 void ios_register_subfloor_image( unsigned long long pref_base, unsigned long long size,
                                   unsigned long long real_base, void *owner );
 void ios_register_subfloor_image( unsigned long long pref_base, unsigned long long size,
@@ -12695,8 +15392,11 @@ void ios_register_subfloor_image( unsigned long long pref_base, unsigned long lo
                                           unsigned long long, void * );
     int i, slot = -1;
 
-    if (!pref_base || !size || pref_base >= IOS_SUBFLOOR_FLOOR) return;
+    if (!pref_base || !size) return;
+    if (pref_base >= IOS_SUBFLOOR_FLOOR && !ios_subfloor_high_ok( pref_base, size )) return;   /* ml2240 */
     pthread_mutex_lock( &ios_subfloor_lock );
+    if (pref_base + size > ios_subfloor_ceiling)   /* ml2240: raised before the window is published */
+        __atomic_store_n( &ios_subfloor_ceiling, pref_base + size, __ATOMIC_RELEASE );
     for (i = 0; i < ios_subfloor_count; i++)
     {
         if (!ios_subfloor[i].size)
@@ -12801,7 +15501,7 @@ static uintptr_t ios_subfloor_translate( uint64_t addr, void *peb )
     int i, n = ios_subfloor_count;
     uintptr_t any = 0;
 
-    if (addr >= IOS_SUBFLOOR_FLOOR) return 0;   /* fast reject: the common case */
+    if (addr >= __atomic_load_n( &ios_subfloor_ceiling, __ATOMIC_ACQUIRE )) return 0;   /* fast reject: the common case */
     for (i = 0; i < n; i++)
     {
         uint64_t sz = ios_subfloor[i].size, lo, re;
@@ -12817,6 +15517,53 @@ static uintptr_t ios_subfloor_translate( uint64_t addr, void *peb )
         if (!peb) any = (uintptr_t)(re + (addr - lo));
     }
     return any;
+}
+
+/* Two address probes for server_ios.c's check before an async I/O completion stores an IO_STATUS_BLOCK32
+ * into a 32-bit process (server_ios.c, ios_set_async_iosb). Neither dereferences the address.
+ *
+ * ios_iosb_probe_mapped: is [addr, addr + len) inside the task's mappings, with ANY protection? Only a hole counts as "not mapped": a
+ * page with the wrong protection may be healed by the fault path, and then the store happens as it always did. Mach region queries only,
+ * the recurse form (no port is handed back per call). A failure other than "no region" answers "mapped": in doubt the store is left alone. */
+int ios_iosb_probe_mapped( unsigned long long addr, unsigned long long len );
+int ios_iosb_probe_mapped( unsigned long long addr, unsigned long long len )
+{
+    const unsigned long long end = addr + len;
+    unsigned long long p = addr;
+
+    if (end < addr) return 0;
+    while (p < end)
+    {
+        mach_vm_address_t rb = (mach_vm_address_t)p;
+        mach_vm_size_t    rs = 0;
+        natural_t         depth = 0;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        kern_return_t kr;
+
+        memset( &info, 0, sizeof(info) );
+        kr = mach_vm_region_recurse( mach_task_self(), &rb, &rs, &depth, (vm_region_recurse_info_t)&info, &cnt );
+        if (kr == KERN_INVALID_ADDRESS) return 0;               /* nothing at or above p: a hole to the end of the address space */
+        if (kr != KERN_SUCCESS || !rs) return 1;                /* cannot tell: leave the store alone */
+        if (rb > (mach_vm_address_t)p) return 0;                /* the region starts past p: p is in a hole */
+        p = rb + rs;
+    }
+    return 1;
+}
+
+/* ios_iosb_probe_served_low: below the iOS floor nothing can be mapped; an access there is only ever answered by the fault path's own
+ * registries, a sub-floor image window (ml938) or a low allocation / alias (ml966, ml969). Ask them as the fault path does, for any
+ * owner (a NULL peb), so a hit anywhere keeps the store. */
+int ios_iosb_probe_served_low( unsigned long long addr, unsigned long long len );
+int ios_iosb_probe_served_low( unsigned long long addr, unsigned long long len )
+{
+    extern int ios_lowalloc_translate( unsigned long long addr, unsigned long long len,
+                                       unsigned long long *real_out, void **owner_out );
+    unsigned long long real = 0;
+    void *owner = NULL;
+
+    if (ios_subfloor_translate( addr, NULL ) || ios_subfloor_translate( addr + (len ? len - 1 : 0), NULL )) return 1;
+    return ios_lowalloc_translate( addr, len, &real, &owner );
 }
 
 /* Read `size` bytes at `a` with the opc-implied extension. memcpy, not a cast
@@ -12852,6 +15599,23 @@ static int ios_ld_setvec( ucontext_t *ctx, int rt, uintptr_t a, int bytes )
     if (!ios_neon_valid) return 0;
     memset( v, 0, 16 );
     memcpy( v, (const void *)a, bytes );
+    return 1;
+}
+
+/* Playport: FEAT_LRCPC2's unscaled forms, size 011001 opc 0 imm9 00 Rn Rt, which
+ * FEX emits for a guest access at an offset when the host has LRCPC2 (FEX_HOSTFEATURES
+ * enablelrcpc2). opc 00 is STLUR, a release store; 01 LDAPUR; 10 and 11 LDAPURS*,
+ * sign-extended to 64 or 32 bits as LDUR's opc. Returns 1 for an allocated encoding
+ * with the access's width and opc; the fault address already includes imm9, and no
+ * form writes back. */
+static int ios_rcpc2_unscaled( uint32_t insn, unsigned *bytes, int *opc )
+{
+    const int size = (insn >> 30) & 3, o = (insn >> 22) & 3;
+
+    if ((insn & 0x3F200C00) != 0x19000000 || !PP_FIX_ON( "lrcpc2" )) return 0;
+    if ((size == 3 && o >= 2) || (size == 2 && o == 3)) return 0;   /* unallocated */
+    *bytes = 1u << size;
+    *opc = o;
     return 1;
 }
 
@@ -12908,6 +15672,18 @@ static int ios_emulate_load( ucontext_t *ctx, uint32_t insn, uintptr_t rd_addr )
         if (size == 3 && opc == 2) return 1;           /* PRFM: nothing to do */
         ios_ld_setreg( ctx, rt, ios_ld_extend( rd_addr, size, opc ) );
         return 1;
+    }
+
+    /* LDAPUR* (Playport) */
+    {
+        unsigned rbytes;
+        int ropc;
+        if (ios_rcpc2_unscaled( insn, &rbytes, &ropc ))
+        {
+            if (ropc == 0) return 0;                   /* STLUR -- ios_emulate_store_rel */
+            ios_ld_setreg( ctx, rt, ios_ld_extend( rd_addr, size, ropc ) );
+            return 1;
+        }
     }
 
     /* GPR 9-bit immediate: LDUR / post-index / pre-index / LDTR */
@@ -13004,6 +15780,18 @@ static int ios_emulate_store_rel( ucontext_t *ctx, uint32_t insn, uintptr_t addr
         uint64_t v = ios_get_reg( ctx, rt );
         memcpy( (void *)addr, &v, nbytes );
         return 1;
+    }
+
+    /* STLUR* (Playport) */
+    {
+        unsigned rbytes;
+        int ropc;
+        if (ios_rcpc2_unscaled( insn, &rbytes, &ropc ) && ropc == 0)
+        {
+            uint64_t v = ios_get_reg( ctx, rt );
+            memcpy( (void *)addr, &v, rbytes );
+            return 1;
+        }
     }
 
     /* STXR / STLXR: emulate as a store that always succeeds and report that in
@@ -13250,6 +16038,14 @@ static int ios_subfloor_classify( uint32_t insn, unsigned *bytes, int *is_write 
         (insn & 0x3FFFFC00) == 0x085FFC00 ||                        /* LDAXR   */
         (insn & 0x3FFFFC00) == 0x085F7C00) return 1;                /* LDXR    */
     if ((insn & 0x3F000000) == 0x39000000 && opc != 0) return 1;    /* LDR uimm */
+    {
+        int ropc;
+        if (ios_rcpc2_unscaled( insn, bytes, &ropc ))               /* LDAPUR*, STLUR* */
+        {
+            *is_write = (ropc == 0);
+            return 1;
+        }
+    }
     if ((insn & 0x3F200000) == 0x38000000 && opc != 0) return 1;    /* LDUR 9b  */
     if ((insn & 0x3F200C00) == 0x38200800 && opc != 0) return 1;    /* LDR reg  */
     if ((insn & 0x3E400000) == 0x28400000)                          /* LDP/LDPSW */
@@ -13389,6 +16185,60 @@ static int ios_subfloor_backing_probe( uintptr_t real, unsigned bytes, int need_
 
         p = (uintptr_t)(rb + rs);
     }
+    return 1;
+}
+
+/* LDXR/LDAXR and STXR/STLXR on a serviced low address. STXR succeeds only if the word still holds what this thread's
+ * LDXR read (compare-and-swap on the backing), as the ml1284 path does for alias pages. Keyed by the stack pointer:
+ * no LL/SC loop moves it, and no two threads share one. Returns 1 when the instruction was handled.
+ * env.MADEIRA_SUBFLOOR_EXCL=0 = the old plain load and always-successful store, with which two threads
+ * could both take the same lock. */
+static int ios_subfloor_exclusive( ucontext_t *ctx, uint32_t insn, uintptr_t real )
+{
+    static struct { uint64_t sp, addr, val; } mon[64];
+    static volatile int lock;
+    static unsigned next;
+    static int on = -1;
+    const unsigned size = insn >> 30, nbytes = 1u << size;
+    const uint64_t sp = SP_sig( ctx );
+    const int is_ld = (insn & 0x3FFF7C00) == 0x085F7C00, is_st = (insn & 0x3FE07C00) == 0x08007C00;
+    uint64_t v = 0;
+    int i, ok = 0;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_SUBFLOOR_EXCL" );
+        on = !(e && e[0] == '0');
+    }
+    if (!on || (!is_ld && !is_st) || (real & (nbytes - 1))) return 0;
+    while (__sync_lock_test_and_set( &lock, 1 )) ;
+    for (i = 0; i < 64; i++) if (mon[i].sp == sp) break;
+    if (is_ld)
+    {
+        if (i == 64) i = next++ & 63;
+        memcpy( &v, (const void *)real, nbytes );
+        mon[i].sp = sp; mon[i].addr = real; mon[i].val = v;
+        if ((insn & 31) != 31) REGn_sig( insn & 31, ctx ) = v;
+    }
+    else
+    {
+        const unsigned rs = (insn >> 16) & 31;
+        if (i < 64 && mon[i].addr == real)
+        {
+            uint64_t e = mon[i].val;
+            v = ios_get_reg( ctx, insn & 31 );
+            switch (size)
+            {
+            case 0:  { uint8_t  x = e; ok = __atomic_compare_exchange_n( (uint8_t  *)real, &x, (uint8_t)v,  0, 5, 5 ); break; }
+            case 1:  { uint16_t x = e; ok = __atomic_compare_exchange_n( (uint16_t *)real, &x, (uint16_t)v, 0, 5, 5 ); break; }
+            case 2:  { uint32_t x = e; ok = __atomic_compare_exchange_n( (uint32_t *)real, &x, (uint32_t)v, 0, 5, 5 ); break; }
+            default: { uint64_t x = e; ok = __atomic_compare_exchange_n( (uint64_t *)real, &x, v,           0, 5, 5 ); break; }
+            }
+        }
+        if (i < 64) mon[i].sp = 0;
+        if (rs != 31) REGn_sig( rs, ctx ) = !ok;
+    }
+    __sync_lock_release( &lock );
     return 1;
 }
 
@@ -13547,8 +16397,9 @@ static int ios_subfloor_service( ucontext_t *ctx, void *fault_addr, const char *
     {
         char claimed = 0;
 
-        ok = ios_emulate_load( ctx, insn, real );
-        if (ok) claimed = 'L';
+        ok = ios_subfloor_exclusive( ctx, insn, real );
+        if (ok) claimed = is_write ? 'R' : 'L';
+        if (!ok) { ok = ios_emulate_load( ctx, insn, real ); if (ok) claimed = 'L'; }
         if (!ok) { ok = ios_emulate_store_rel( ctx, insn, real ); if (ok) claimed = 'R'; }
         if (!ok) { ok = ios_emulate_store( ctx, insn, real );     if (ok) claimed = 'S'; }
 
@@ -13646,6 +16497,86 @@ static int ios_subfloor_service( ucontext_t *ctx, void *fault_addr, const char *
                      ios_subfloor_hits + 1, no_frame, n ? line : " (none above 2000)" );
         }
     }
+    /* kuser-trace-1 (RE Requiem freeze probe, Dec 13). Off by default:
+     * env.MADEIRA_KUSER_TRACE = 1 in the game's own config. Pure logging.
+     * Every ~1 s it prints who took these traps in that second: the top
+     * (Windows tid, host pc, host lr, guest RIP) keys with counts, so the
+     * clock reader (which DLL function, called from where, on which thread)
+     * and the guest code a frozen worker runs are named. Addresses are raw;
+     * map them with the "Load module X: base" lines. Counting runs only on
+     * the Mach exception thread (one thread, no lock); the segv path skips. */
+    {
+        static int kt_on = -1;
+        if (kt_on < 0)
+        {
+            const char *e = getenv( "MADEIRA_KUSER_TRACE" );   /* env.MADEIRA_KUSER_TRACE = 1 */
+            kt_on = (e && atoi( e ) > 0) ? 1 : 0;
+            if (kt_on) dprintf( 2, "[kuser-trace] rev=kuser-trace-1 on (off: env.MADEIRA_KUSER_TRACE = 0)\n" );
+        }
+        if (kt_on && via && via[0] == 'm')
+        {
+            enum { KT_N = 128 };
+            static struct { uint32_t tid; uint64_t pc, lr, grip; uint64_t gaddr; unsigned long long n; } kt[KT_N];
+            static unsigned long long kt_total, kt_dropped;
+            static uint64_t kt_start;
+            uint64_t now = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ), x18 = REGn_sig( 18, ctx ), x28 = REGn_sig( 28, ctx );
+            uint64_t pc = (uint64_t)PC_sig( ctx ), lr = REGn_sig( 30, ctx ), grip = 0, tid64 = 0;
+            mach_vm_size_t g2 = 0;
+            unsigned h, i;
+
+            if (!kt_start) kt_start = now;
+            /* Windows tid: TEB (x18 in ARM64EC and FEX code) ClientId.UniqueThread at +0x48. */
+            if (x18 >= 0x100000000ULL && x18 < 0xfffffff000000000ULL)
+                mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(x18 + 0x48), 8,
+                                        (mach_vm_address_t)&tid64, &g2 );
+            /* guest RIP from the FEX frame, as ml1055 reads it (0 = native EC code). */
+            g2 = 0;
+            if (x28 >= 0x100000000ULL && x28 < 0xfffffff000000000ULL)
+                mach_vm_read_overwrite( mach_task_self(), (mach_vm_address_t)(x28 + 0x18), 8,
+                                        (mach_vm_address_t)&grip, &g2 );
+            h = (unsigned)(((pc >> 2) ^ (lr >> 3) ^ (grip >> 4) ^ tid64 * 0x9e37u) % KT_N);
+            for (i = 0; i < KT_N; i++, h = (h + 1) % KT_N)
+            {
+                if (kt[h].n && kt[h].tid == (uint32_t)tid64 && kt[h].pc == pc && kt[h].lr == lr && kt[h].grip == grip)
+                { kt[h].n++; break; }
+                if (!kt[h].n)
+                {
+                    kt[h].tid = (uint32_t)tid64; kt[h].pc = pc; kt[h].lr = lr; kt[h].grip = grip;
+                    kt[h].gaddr = addr; kt[h].n = 1; break;
+                }
+            }
+            if (i == KT_N) kt_dropped++;
+            kt_total++;
+            if (now - kt_start >= 1000000000ULL)
+            {
+                static unsigned window;
+                struct timeval tv; struct tm tmv; time_t tt;
+                char line[1800]; int n = 0, k;
+                gettimeofday( &tv, NULL ); tt = tv.tv_sec; localtime_r( &tt, &tmv );
+                for (k = 0; k < 8; k++)
+                {
+                    unsigned best = KT_N;
+                    for (i = 0; i < KT_N; i++)
+                        if (kt[i].n && (best == KT_N || kt[i].n > kt[best].n)) best = i;
+                    if (best == KT_N) break;
+                    n += snprintf( line + n, sizeof(line) - n,
+                                   " | tid %04x n=%llu pc=%#llx lr=%#llx rip=%#llx kuser+%#llx",
+                                   kt[best].tid, kt[best].n, (unsigned long long)kt[best].pc,
+                                   (unsigned long long)kt[best].lr, (unsigned long long)kt[best].grip,
+                                   (unsigned long long)(kt[best].gaddr - 0x7ffe0000ULL) );
+                    kt[best].n = 0;   /* taken; the table is cleared below anyway */
+                    if (n >= (int)sizeof(line) - 160) break;
+                }
+                dprintf( 2, "[kuser-trace] %02d:%02d:%02d.%03d w%u %llu traps in %.2f s (dropped %llu)%s\n",
+                         tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(tv.tv_usec / 1000), window++,
+                         kt_total, (double)(now - kt_start) / 1e9,
+                         kt_dropped, n ? line : "" );
+                memset( kt, 0, sizeof(kt) );
+                kt_total = kt_dropped = 0;
+                kt_start = now;
+            }
+        }
+    }
     if ((++ios_subfloor_hits & 0xFFF) == 1)
         dprintf( 2, "[subfloor] ml956 serviced %llu access(es) (%llu unhandled, %llu refused) via=%s; "
                  "latest guest %#llx -> real %#llx insn=%#010x\n",
@@ -13655,6 +16586,34 @@ static int ios_subfloor_service( ucontext_t *ctx, void *fault_addr, const char *
 }
 #endif
 
+
+/* madeira ml-erE251 [heal-host-prot]: env.MADEIRA_HEAL_HOST_PAGE_PROT = 0 turns it off (default on).
+ * bus_handler's [wr-strip] and [bus-reheal] repairs mprotect the whole 16 KB host page, but took the
+ * protection of the one 4 KB Windows page that faulted, so the other three 4 KB pages (a guard page,
+ * a read-only or no-access neighbour) got it too. With this on they apply what Wine itself gives that
+ * host page (mprotect_range: the union of its four vprot bytes, guard included), and heal only if
+ * that still grants the access that faulted. Read once. */
+static int ios_er_heal_hp = -1;
+
+static int ios_er_heal_prot( const void *addr, int want, const char *via )
+{
+    extern int ios_host_page_expected_prot( const void *addr );
+    int v = __atomic_load_n( &ios_er_heal_hp, __ATOMIC_RELAXED ), host;
+    static unsigned logged;
+
+    if (v < 0)
+    {
+        const char *e = getenv( "MADEIRA_HEAL_HOST_PAGE_PROT" );
+        v = (e && e[0] == '0' && !e[1]) ? 0 : 1;   /* "0" = old: the faulting 4 KB page's protection */
+        __atomic_store_n( &ios_er_heal_hp, v, __ATOMIC_RELAXED );
+    }
+    if (!v) return want;
+    host = ios_host_page_expected_prot( addr );
+    if (host != want && logged++ < 8)
+        dprintf( 2, "[heal-host-prot] ml-erE251 %s addr=%p 4K-page prot=%d host-page prot=%d: using the host-page prot\n",
+                 via, addr, want, host );
+    return host;
+}
 
 /**********************************************************************
  *		bus_handler
@@ -13683,8 +16642,8 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         /* iOS user space starts ~0x100000000; anything below is unmapped. */
         int bus_pc_ok = (bus_pc_val >= 0x100000000ULL);
         int bus_lr_ok = (bus_lr_val >= 0x100000000ULL + 4);
-        uint32_t bus_insn = bus_pc_ok ? *(uint32_t*)bus_pc_val : 0;
-        uint32_t bus_branch_insn = bus_lr_ok ? *(uint32_t*)(bus_lr_val - 4) : 0;
+        uint32_t bus_insn = bus_pc_ok ? ios_er_rd32( bus_pc_val ) : 0;   /* ml-erE190 */
+        uint32_t bus_branch_insn = bus_lr_ok ? ios_er_rd32( bus_lr_val - 4 ) : 0;
         ERR("BUS #%d: pc=%p addr=%p x16=%p x17=%p x18=%p lr=%p insn=0x%08x branch@lr-4=0x%08x%s\n",
             bus_count, (void*)bus_pc_val, siginfo->si_addr,
             (void*)REGn_sig(16, (ucontext_t*)sigcontext),
@@ -13757,8 +16716,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          * data bytes for thousands of faults. Log diagnostics and crash. */
         {
             uintptr_t rx = (uintptr_t)ios_jit_rx_base_global;
-            size_t pool_sz = ios_jit_pool_size_global;
-            if ((rx && (uintptr_t)pc >= rx && (uintptr_t)pc < rx + pool_sz) ||
+            if ((rx && ios_jit_rx_in_pool( (uintptr_t)pc )) ||   /* pool-pair-below: an exe page in the pool hole is not pool */
                 ios_jit_low_contains( (uintptr_t)pc ))   /* madeira-bcd pool-low */
             {
                 extern volatile uint64_t g_wine_return_pc;
@@ -13783,7 +16741,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                     /* Read instruction at LR-4 (the BL/BLR that set LR) */
                     uint32_t insn_lr_m4 = 0;
                     uintptr_t lr_val = (uintptr_t)LR_sig(bus_ctx);
-                    if (lr_val >= 4) insn_lr_m4 = *(uint32_t *)(lr_val - 4);
+                    if (lr_val >= 4) insn_lr_m4 = ios_er_rd32( lr_val - 4 );   /* ml-erE190 */
                     ERR("  disp_entry=%llu segv_count=%d insn@LR-4=0x%08x\n",
                         (unsigned long long)g_wine_dispatcher_count,
                         ios_total_segv_count, insn_lr_m4);
@@ -13891,7 +16849,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
 
         /* madeira-bcd pool-low: a store into region C goes through its alias at
          * the same distance (rw_addr below holds for it unchanged) */
-        if ((rx && fault >= rx && fault < rx + pool_sz) || (rx && rw && ios_jit_low_contains( fault )))
+        if ((rx && ios_jit_rx_in_pool( (uintptr_t)fault )) || (rx && rw && ios_jit_low_contains( fault )))   /* pool-pair-below: the hole's RW alias is PROT_NONE */
         {
             uintptr_t rw_addr = fault - rx + rw;
             uint32_t insn = *(uint32_t *)(uintptr_t)PC_sig(bus_ctx);
@@ -13984,7 +16942,7 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
          *
          * Order: wine repair first; then a safe readability probe decides
          * honest-AV (unreadable) vs genuine-alignment 80000002 (readable). */
-        if (!is_exec_fault && !(rx && fault >= rx && fault < rx + pool_sz) &&
+        if (!is_exec_fault && !(rx && ios_jit_rx_in_pool( (uintptr_t)fault )) &&   /* pool-pair-below: a hole fault is repaired like any other */
             !(rx && rw && ios_jit_low_contains( fault )))   /* madeira-bcd pool-low */
         {
             EXCEPTION_RECORD vrec = { EXCEPTION_ACCESS_VIOLATION };
@@ -14016,14 +16974,33 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                 else if ((f_insn & 0x0a000000) == 0x08000000 && !(f_insn & 0x00400000))
                     vrec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
             }
+            {
+                /* A data abort's ISS.WnR names the direction where the opcode test
+                 * cannot: an LSE atomic (LDADDAL, SWPAL: an x86 lock add or xchg
+                 * under FEX) has bit 22 set, yet faults as a write. FEX services a
+                 * write to a page it protects for self-modifying code; a read is
+                 * raised to the guest. Cache maintenance (ISS.CM) reports WnR=1 too. */
+                DWORD64 esr = get_fault_esr( bus_ctx );
+                unsigned ec = (unsigned)(esr >> 26);
+                if ((ec == 0x24 || ec == 0x25) && (esr & (1u << 6)) && !(esr & (1u << 8)) && PP_FIX_ON( "atomic-wnr" ))
+                    vrec.ExceptionInformation[0] = EXCEPTION_WRITE_FAULT;
+            }
 
-            if (!virtual_handle_fault( &vrec, (void *)SP_sig(bus_ctx) ))
+            if (!virtual_handle_fault( get_thread_data(), &vrec, (void *)SP_sig(bus_ctx) ))
             {
                 static int bus_healed;
                 if (bus_healed < 16 && ++bus_healed <= 16)
                     ERR("[bus-heal] virtual_handle_fault repaired addr=%p (pc=%p) — "
                         "guard/watch/commit state, was fatal before ml420\n",
                         siginfo->si_addr, pc);
+                ios_fixup_x18_for_return( bus_ctx );
+                return;
+            }
+
+            /* [syscall-fault] the page cannot be repaired. If a system call is reading or writing it inside a __TRY (a
+             * ReadProcessMemory probe of the process's own memory), that call fails; it must not become a guest exception. */
+            if (ios_bus_syscall_fault( bus_ctx, &vrec ))
+            {
                 ios_fixup_x18_for_return( bus_ctx );
                 return;
             }
@@ -14295,7 +17272,12 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                 mach_port_t ro = MACH_PORT_NULL;
                 int host_prot = -1;
 
-                if (mach_vm_region( mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64,
+                /* PLA-242: only a write can find its write stripped, so a read
+                 * (every guest split lock: an alignment fault reports WnR=0) skips
+                 * the region query, a Mach call on each of them; its sampled
+                 * [wr-strip] line shows host_prot=-1. */
+                if ((is_write || !PP_FIX_ON( "wr-strip-skip" )) &&
+                    mach_vm_region( mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64,
                                     (vm_region_info_t)&rbi, &rc, &ro ) == KERN_SUCCESS)
                     host_prot = rbi.protection;
 
@@ -14323,16 +17305,42 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                     {
                         enum { WR_HPAGE = 0x4000 };
                         char *hp = (char *)((uintptr_t)siginfo->si_addr & ~(uintptr_t)(WR_HPAGE - 1));
-                        if (!mprotect( hp, WR_HPAGE, want ))
+                        int hwant = ios_er_heal_prot( siginfo->si_addr, want, "wr-strip" );   /* ml-erE251 */
+                        if (hwant >= 0 && (hwant & PROT_WRITE) && !mprotect( hp, WR_HPAGE, hwant ))
                         {
                             ++wr_healed;
                             ERR("[wr-strip] restored prot=%d on %p — resuming "
-                                "(healed=%lu) rev=ml552\n", want, hp, wr_healed);
+                                "(healed=%lu) rev=ml552\n", hwant, hp, wr_healed);
                             ios_fixup_x18_for_return( bus_ctx );
                             return;
                         }
+                        /* madeira wr-strip-noexec (FINAL FANTASY XIII bink2w32.dll, 216 player log):
+                         * a 32-bit x86 image with 4 KB sections puts a code page (vprot 0x25) and a
+                         * write-copy data page (0x29) in one 16 KB host page, so the host-page union
+                         * above asks for RWX. The region's max protection has no EXECUTE (log:
+                         * "prot=1 max=3"), so iOS refuses with EACCES and the first write to bink's
+                         * data kills the DLL init. x86 guest code runs from FEX's JIT, never from this
+                         * page, so retry once without EXECUTE, only when the host never allowed it
+                         * there. Off by default; env.MADEIRA_WR_STRIP_NOEXEC = 1 turns it on. */
+                        if (hwant >= 0 && (hwant & PROT_WRITE) && (hwant & PROT_EXEC) && errno == EACCES &&
+                            host_prot >= 0 && !(rbi.max_protection & VM_PROT_EXECUTE))
+                        {
+                            /* Read every time (duet-research): the app stays open between games, and a value kept
+                             * from an earlier game left this off for the one it is written for. Rare path. */
+                            const char *e = getenv( "MADEIRA_WR_STRIP_NOEXEC" );
+                            int wr_noexec = e && e[0] == '1' && !e[1];
+                            if (wr_noexec && !mprotect( hp, WR_HPAGE, hwant & ~PROT_EXEC ))
+                            {
+                                ++wr_healed;
+                                ERR("[wr-strip-noexec] restored prot=%d (asked %d, max=%d has no exec) on %p — resuming "
+                                    "(healed=%lu) off: env.MADEIRA_WR_STRIP_NOEXEC = 0\n",
+                                    hwant & ~PROT_EXEC, hwant, (int)rbi.max_protection, hp, wr_healed);
+                                ios_fixup_x18_for_return( bus_ctx );
+                                return;
+                            }
+                        }
                         ERR("[wr-strip] mprotect(%p, %d) FAILED errno=%d — falling to AV rev=ml552\n",
-                            (void *)hp, want, errno);
+                            (void *)hp, hwant, (hwant >= 0 && (hwant & PROT_WRITE)) ? errno : 0);   /* ml-erE251: errno 0 = host page not writable, not tried */
                     }
                     else if (is_write)
                     {
@@ -14365,7 +17373,8 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                          * Mach FUNCTION, not a size (see the ml-era note above) */
                         enum { BUS_HPAGE = 0x4000 };
                         char *hpage = (char *)((uintptr_t)siginfo->si_addr & ~(uintptr_t)(BUS_HPAGE - 1));
-                        if (!mprotect( hpage, BUS_HPAGE, want ))
+                        int hwant = ios_er_heal_prot( siginfo->si_addr, want, "bus-reheal" );   /* ml-erE251 */
+                        if (hwant > 0 && (hwant & PROT_READ) && !mprotect( hpage, BUS_HPAGE, hwant ))
                         {
                             /* ml560: the old text asserted "host had stripped it".
                              * ml559 disproved that for the fatal case: the same fault
@@ -14376,12 +17385,12 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                             ERR("[bus-reheal] #%d re-applied prot=%d on %p (read probe FAILED; "
                                 "wine says committed+readable — NOT verified as a protection "
                                 "strip, see [bus-rgn] OWNER/VERDICT) — resuming rev=ml560\n",
-                                rehealed, want, hpage);
+                                rehealed, hwant, hpage);
                             ios_fixup_x18_for_return( bus_ctx );
                             return;
                         }
                         ERR("[bus-reheal] #%d mprotect(%p, want=%d) FAILED errno=%d — falling to AV\n",
-                            rehealed, (void *)hpage, want, errno);
+                            rehealed, (void *)hpage, hwant, (hwant > 0 && (hwant & PROT_READ)) ? errno : 0);   /* ml-erE251: errno 0 = host page not readable, not tried */
                     }
                 }
                 /* unreadable target = an access violation, NOT misalignment.
@@ -14439,6 +17448,14 @@ static void bus_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                 if ((ec == 0x24 || ec == 0x25) && (esr & 0x3f) != 0x21)
                 {
                     static unsigned protection_av_logs;
+                    /* [syscall-fault] a permission fault of a system call's __TRY (a write probe of a read-only buffer, a read
+                     * of a page that lost READ) fails the call, as above; guest code never reaches this (its stack pointer is not
+                     * on the kernel stack and it has no jmp_buf). */
+                    if (ios_bus_syscall_fault( bus_ctx, &vrec ))
+                    {
+                        ios_fixup_x18_for_return( bus_ctx );
+                        return;
+                    }
                     if (protection_av_logs++ < 16)
                         dprintf( 2, "[bus-data-av] pc=%p addr=%p esr=%08x rw=%lu\n",
                                  pc, siginfo->si_addr, esr,
@@ -15075,6 +18092,15 @@ static int ios_thread_ctl_has_teb( void )
 {
     return NtCurrentTeb() != NULL;
 }
+
+/* Wine 11.22 has system threads (PsCreateSystemThread; only the ICMP listener of
+ * nsiproxy uses one): a thread WITH unix thread data but WITHOUT a TEB. It has no
+ * guest context, so the control signals are handled the way upstream does for it. */
+static int ios_thread_ctl_is_system( void )
+{
+    struct thread_data *data = get_thread_data();
+    return data && !data->teb;
+}
 #endif
 
 /**********************************************************************
@@ -15087,6 +18113,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     ucontext_t *context = sigcontext;
 #ifdef WINE_IOS
     ios_track_signal( signal, context );
+    if (ios_thread_ctl_is_system()) abort_thread(0);
     if (!ios_thread_ctl_has_teb())
     {
         static int noteb_quit;
@@ -15095,7 +18122,7 @@ static void quit_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         return;
     }
 #endif
-    if (!is_inside_syscall( SP_sig(context) )) user_mode_abort_thread( 0, get_syscall_frame() );
+    if (!is_inside_syscall( get_thread_data(), SP_sig(context) )) user_mode_abort_thread( 0, get_syscall_frame( get_thread_data() ) );
     abort_thread(0);
 }
 
@@ -15111,6 +18138,11 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
     CONTEXT context;
 #ifdef WINE_IOS
     ios_track_signal( signal, ucontext );
+    if (ios_thread_ctl_is_system())
+    {
+        server_select( NULL, 0, SELECT_INTERRUPTIBLE, 0, NULL, NULL );   /* as Wine 11.22 */
+        return;
+    }
     if (!ios_thread_ctl_has_teb())      /* ml483 (#87) — see ios_thread_ctl_has_teb */
     {
         static int noteb_usr1;
@@ -15119,18 +18151,26 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         return;
     }
 #endif
-    if (is_inside_syscall( SP_sig(ucontext) ))
+    if (is_inside_syscall( get_thread_data(), SP_sig(ucontext) ))
     {
         context.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
+        struct keep_jit_regs jit;
+
         NtGetContextThread( GetCurrentThread(), &context );
+        keep_jit_regs_save( &jit, context.Pc, context.X );
         wait_suspend( &context );
+        keep_jit_regs_restore( &jit, &context );
         NtSetContextThread( GetCurrentThread(), &context );
     }
     else
     {
+        struct keep_jit_regs jit;
+
         save_context( &context, ucontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+        keep_jit_regs_save( &jit, context.Pc, context.X );
         wait_suspend( &context );
+        keep_jit_regs_restore( &jit, &context );
         restore_context( &context, ucontext );
 #ifdef WINE_IOS
         ios_fixup_x18_for_return( ucontext );
@@ -15151,7 +18191,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *sigcontext )
                                       * check below — reading TEB+0x378 here is
                                       * what killed the ml482 run. */
 #else
-    struct syscall_frame *frame = get_syscall_frame();
+    struct syscall_frame *frame = get_syscall_frame( get_thread_data() );
 #endif
     ucontext_t *context = sigcontext;
     DWORD i;
@@ -15164,10 +18204,10 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *sigcontext )
             dprintf( 2, "[sig-noteb] SIGUSR2 (set-context) on a TEB-less thread — ignoring rev=ml483\n" ); }
         return;
     }
-    frame = get_syscall_frame();
+    frame = get_syscall_frame( get_thread_data() );
 #endif
 
-    if (!is_inside_syscall( SP_sig(context) ))
+    if (!is_inside_syscall( get_thread_data(), SP_sig(context) ))
     {
 #ifdef WINE_IOS
         ios_fixup_x18_for_return( context );
@@ -15205,14 +18245,30 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *sigcontext )
  */
 NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *info, ULONG len )
 {
-    return STATUS_NOT_IMPLEMENTED;
+    /* madeira [selector-answer] (env MADEIRA_EC_SELECTOR_ANSWER = 0 turns it off). rev=selector-answer-1.
+     * Credit: BOR1NG (Avery Felts, https://github.com/aaf2tbz), MetalSharp-Wine 707e95be3e (0154) "ntdll: Answer
+     * selector queries on ARM64 as Windows does" (LGPL-2.1, https://github.com/metalsharp/MetalSharp-Wine).
+     * ARM64 has no descriptor tables. Windows answers as x86 does for a selector it has no entry for:
+     * STATUS_UNSUCCESSFUL, or STATUS_NO_LDT for an LDT selector; this returned STATUS_NOT_IMPLEMENTED.
+     * RtlWow64GetThreadSelectorEntry() answers for the WoW64 GDT selectors itself.
+     * The switch is read again on every call (this unix image outlives a game session; see
+     * [x64-rwx-reread] in virtual_ios.c) and logged when it changes. */
+    static int logged = -1;
+    const char *e = getenv( "MADEIRA_EC_SELECTOR_ANSWER" );
+    int on = !(e && e[0] == '0');
+
+    if (on != __atomic_exchange_n( &logged, on, __ATOMIC_RELAXED ))
+        ERR( "[selector-answer] rev=selector-answer-1 %s\n", on ? "on" : "off (MADEIRA_EC_SELECTOR_ANSWER=0)" );
+    if (!on) return STATUS_NOT_IMPLEMENTED;
+    if (len != sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
+    return (info->Selector & 4) ? STATUS_NO_LDT : STATUS_UNSUCCESSFUL;
 }
 
 
 /**********************************************************************
  *             signal_init_threading
  */
-void signal_init_threading(void)
+void signal_init_threading(void)   /* Wine 11.22 dropped it; kept as a no-op, nothing calls it */
 {
 }
 
@@ -15237,15 +18293,13 @@ void signal_free_thread( TEB *teb )
 /**********************************************************************
  *		signal_init_process
  */
-void signal_init_process(void)
+void signal_init_process( TEB *teb )
 {
     struct sigaction sig_act;
-    struct ntdll_thread_data *thread_data = ntdll_get_thread_data();
-    void *kernel_stack = (char *)thread_data->kernel_stack + kernel_stack_size;
 
-    thread_data->syscall_frame = (struct syscall_frame *)kernel_stack - 1;
-
-    signal_alloc_thread( NtCurrentTeb() );
+    /* Wine 11.22: the kernel stack follows the signal stack in the thread data block */
+    alloc_syscall_frame( sizeof(struct syscall_frame) );
+    signal_alloc_thread( teb );
 
 #ifdef WINE_IOS
     /* Create TLS key for TEB storage (used by x18 binary patcher trampolines) */
@@ -15307,9 +18361,11 @@ static inline ULONG ios_wow_guest_in( const void *host, ULONG_PTR wow_base )
     return host ? (ULONG)((ULONG_PTR)host - wow_base) : 0;
 }
 
-void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, TEB *teb )
+void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
 {
-    struct syscall_frame *frame = ((struct ntdll_thread_data *)&teb->GdiTebBatch)->syscall_frame;
+    /* Wine 11.22: `suspend` comes from the thread data (set by server_ios.c) */
+    BOOL suspend = get_thread_data()->suspend;
+    struct syscall_frame *frame = ((struct teb_data *)&teb->GdiTebBatch)->syscall_frame;
     CONTEXT *ctx, context = { CONTEXT_ALL };
     I386_CONTEXT *i386_context;
     ARM_CONTEXT *arm_context;
@@ -15325,14 +18381,25 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
      * pLdrSystemDllInitBlock->pRtlUserThreadStart is already published guest.
      * Without a guest window wow_base is 0 and this is the upstream code. */
     ULONG_PTR wow_base = ios_wow_base_for_peb( teb->Peb );
+    /* A thread of a child process in its own guest window gets THAT process's PEB32 (the page
+     * after its PEB), not the main process's wow_peb, when its argument is the PEB.
+     * MADEIRA_WOW_CHILD_PEB=0 always passes wow_peb as before. */
+    static int wow_child_peb = -1;
+    if (wow_child_peb < 0)
+    {
+        const char *e = getenv( "MADEIRA_WOW_CHILD_PEB" );
+        wow_child_peb = !(e && e[0] == '0');
+    }
+    void *proc_peb = wow_child_peb ? (void *)teb->Peb : (void *)peb;
+    void *proc_wow_peb = (wow_child_peb && wow_base) ? (char *)teb->Peb + page_size : (void *)wow_peb;
 #define IOS_WOW_GUEST_IN(ptr) ios_wow_guest_in( (ptr), wow_base )
 
-    if ((i386_context = get_cpu_area( IMAGE_FILE_MACHINE_I386 )))
+    if ((i386_context = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_I386 )))
     {
         XMM_SAVE_AREA32 *fpu = (XMM_SAVE_AREA32 *)i386_context->ExtendedRegisters;
         i386_context->ContextFlags = CONTEXT_I386_ALL;
         i386_context->Eax = IOS_WOW_GUEST_IN( entry );
-        i386_context->Ebx = IOS_WOW_GUEST_IN( arg == peb ? (void *)wow_peb : arg );
+        i386_context->Ebx = IOS_WOW_GUEST_IN( (arg == proc_peb || arg == peb) ? proc_wow_peb : arg );
         i386_context->Esp = get_wow_teb( teb )->Tib.StackBase - 16;
         i386_context->Eip = pLdrSystemDllInitBlock->pRtlUserThreadStart;
         i386_context->SegCs = 0x23;
@@ -15346,11 +18413,11 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, BOOL suspend, 
         fpu->MxCsr = 0x1f80;
         fpux_to_fpu( &i386_context->FloatSave, fpu );
     }
-    else if ((arm_context = get_cpu_area( IMAGE_FILE_MACHINE_ARMNT )))
+    else if ((arm_context = get_cpu_area( get_thread_data(), IMAGE_FILE_MACHINE_ARMNT )))
     {
         arm_context->ContextFlags = CONTEXT_ARM_ALL;
         arm_context->R0 = IOS_WOW_GUEST_IN( entry );
-        arm_context->R1 = IOS_WOW_GUEST_IN( arg == peb ? (void *)wow_peb : arg );
+        arm_context->R1 = IOS_WOW_GUEST_IN( (arg == proc_peb || arg == peb) ? proc_wow_peb : arg );
         arm_context->Sp = get_wow_teb( teb )->Tib.StackBase;
         arm_context->Pc = pLdrSystemDllInitBlock->pRtlUserThreadStart;
         if (arm_context->Pc & 1) arm_context->Cpsr |= 0x20; /* thumb mode */
@@ -15695,10 +18762,10 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
                    __ASM_CFI(".cfi_rel_offset 28,0x58\n\t")
                    "add x5, x29, #0xc0\n\t"     /* syscall_cfa */
                    /* set syscall frame */
-                   "ldr x4, [x3, #0x378]\n\t"   /* thread_data->syscall_frame */
+                   "ldr x4, [x2, #0x378]\n\t"   /* thread_data->syscall_frame */
                    "cbnz x4, 1f\n\t"
                    "sub x4, sp, #0x330\n\t"     /* sizeof(struct syscall_frame) */
-                   "str x4, [x3, #0x378]\n\t"   /* thread_data->syscall_frame */
+                   "str x4, [x2, #0x378]\n\t"   /* thread_data->syscall_frame */
                    "1:\tstr wzr, [x4, #0x10c]\n\t" /* frame->restore_flags */
                    "stp xzr, x5, [x4, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
                    /* switch to kernel stack */

@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
  * Server-side file mapping management
  *
@@ -20,6 +22,14 @@
 
 #include "config.h"
 
+/* The madeira.cfg reader comes before Wine's headers: winnt.h poisons strncpy, which
+ * the header-only reader uses. env.MADEIRA_ILONLY_WOW64 is read before the bridge
+ * exports env. lines (ml1236). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "../madeira_cfg.h"
+#pragma GCC diagnostic pop
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,10 +40,14 @@ extern void ws_log(const char *fmt, ...);
 #endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>   /* ilonly-machine: strdup, strtok_r */
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_RANDOM_H
+# include <sys/random.h>
+#endif
 #ifdef HAVE_LINUX_MEMFD_H
 # include <linux/memfd.h>
 #endif
@@ -73,27 +87,10 @@ static void ranges_destroy( struct object *obj );
 
 static const struct object_ops ranges_ops =
 {
-    sizeof(struct ranges),     /* size */
-    &no_type,                  /* type */
-    ranges_dump,               /* dump */
-    no_add_queue,              /* add_queue */
-    NULL,                      /* remove_queue */
-    NULL,                      /* signaled */
-    NULL,                      /* satisfied */
-    no_signal,                 /* signal */
-    no_get_fd,                 /* get_fd */
-    default_get_sync,          /* get_sync */
-    default_map_access,        /* map_access */
-    default_get_sd,            /* get_sd */
-    default_set_sd,            /* set_sd */
-    no_get_full_name,          /* get_full_name */
-    no_lookup_name,            /* lookup_name */
-    no_link_name,              /* link_name */
-    NULL,                      /* unlink_name */
-    no_open_file,              /* open_file */
-    no_kernel_obj_list,        /* get_kernel_obj_list */
-    no_close_handle,           /* close_handle */
-    ranges_destroy             /* destroy */
+    .size    = sizeof(struct ranges),
+    .type    = &no_type,
+    .dump    = ranges_dump,
+    .destroy = ranges_destroy,
 };
 
 /* file backing the shared sections of a PE image mapping */
@@ -110,27 +107,10 @@ static void shared_map_destroy( struct object *obj );
 
 static const struct object_ops shared_map_ops =
 {
-    sizeof(struct shared_map), /* size */
-    &no_type,                  /* type */
-    shared_map_dump,           /* dump */
-    no_add_queue,              /* add_queue */
-    NULL,                      /* remove_queue */
-    NULL,                      /* signaled */
-    NULL,                      /* satisfied */
-    no_signal,                 /* signal */
-    no_get_fd,                 /* get_fd */
-    default_get_sync,          /* get_sync */
-    default_map_access,        /* map_access */
-    default_get_sd,            /* get_sd */
-    default_set_sd,            /* set_sd */
-    no_get_full_name,          /* get_full_name */
-    no_lookup_name,            /* lookup_name */
-    no_link_name,              /* link_name */
-    NULL,                      /* unlink_name */
-    no_open_file,              /* open_file */
-    no_kernel_obj_list,        /* get_kernel_obj_list */
-    no_close_handle,           /* close_handle */
-    shared_map_destroy         /* destroy */
+    .size    = sizeof(struct shared_map),
+    .type    = &no_type,
+    .dump    = shared_map_dump,
+    .destroy = shared_map_destroy,
 };
 
 static struct list shared_map_list = LIST_INIT( shared_map_list );
@@ -176,10 +156,21 @@ struct mapping
     struct ranges       *committed;  /* list of committed ranges in this mapping */
     struct shared_map   *shared;     /* temp file for shared PE mapping */
     char                *exp_name;   /* export name (for PE image mapping) */
+    void                *ver_res;    /* version resource (for PE image mapping) */
     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
+    data_size_t          ver_len;    /* length of version resource (for PE image mapping) */
+};
+
+struct mapping_init_data
+{
+    mem_size_t   size;
+    unsigned int flags;
+    unsigned int file_access;
+    struct fd   *fd;
 };
 
 static void mapping_dump( struct object *obj, int verbose );
+static bool mapping_init( struct object *obj, const void *init_data );
 static struct fd *mapping_get_fd( struct object *obj );
 extern int madeira_luajit_compat_fd( int unix_fd, off_t file_size );   /* luajit_compat.c */
 static void mapping_destroy( struct object *obj );
@@ -187,43 +178,17 @@ static enum server_fd_type mapping_get_fd_type( struct fd *fd );
 
 static const struct object_ops mapping_ops =
 {
-    sizeof(struct mapping),      /* size */
-    &mapping_type,               /* type */
-    mapping_dump,                /* dump */
-    no_add_queue,                /* add_queue */
-    NULL,                        /* remove_queue */
-    NULL,                        /* signaled */
-    NULL,                        /* satisfied */
-    no_signal,                   /* signal */
-    mapping_get_fd,              /* get_fd */
-    default_get_sync,            /* get_sync */
-    default_map_access,          /* map_access */
-    default_get_sd,              /* get_sd */
-    default_set_sd,              /* set_sd */
-    default_get_full_name,       /* get_full_name */
-    no_lookup_name,              /* lookup_name */
-    directory_link_name,         /* link_name */
-    default_unlink_name,         /* unlink_name */
-    no_open_file,                /* open_file */
-    no_kernel_obj_list,          /* get_kernel_obj_list */
-    no_close_handle,             /* close_handle */
-    mapping_destroy              /* destroy */
+    .size    = sizeof(struct mapping),
+    .type    = &mapping_type,
+    .dump    = mapping_dump,
+    .init    = mapping_init,
+    .get_fd  = mapping_get_fd,
+    .destroy = mapping_destroy,
 };
 
 static const struct fd_ops mapping_fd_ops =
 {
-    default_fd_get_poll_events,   /* get_poll_events */
-    default_poll_event,           /* poll_event */
-    mapping_get_fd_type,          /* get_fd_type */
-    no_fd_read,                   /* read */
-    no_fd_write,                  /* write */
-    no_fd_flush,                  /* flush */
-    no_fd_get_file_info,          /* get_file_info */
-    no_fd_get_volume_info,        /* get_volume_info */
-    no_fd_ioctl,                  /* ioctl */
-    default_fd_cancel_async,      /* cancel_async */
-    no_fd_queue_async,            /* queue_async */
-    default_fd_reselect_async     /* reselect_async */
+    .get_fd_type = mapping_get_fd_type,
 };
 
 /* free address ranges for PE image mappings */
@@ -281,11 +246,36 @@ static inline mem_size_t round_size( mem_size_t size, mem_size_t mask )
     return (size + mask) & ~mask;
 }
 
+#ifndef HAVE_GETRANDOM
+static ssize_t getrandom( void *buffer, size_t size, unsigned int flags )
+{
+    static int urandom_fd = -2;
+
+    if (urandom_fd == -2) urandom_fd = open( "/dev/urandom", O_RDONLY );
+    if (urandom_fd == -1) return 0;
+    return read( urandom_fd, buffer, size );
+}
+#endif
+
+static unsigned int map_random(void)
+{
+    static unsigned int pos, data[32];
+
+    if (!pos)
+    {
+        if (getrandom( data, sizeof(data), 0 ) == -1) return 0;
+        pos = ARRAY_SIZE( data );
+    }
+    return data[--pos];
+}
+
 void init_memory(void)
 {
+    unsigned int random = map_random();
+
     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
-    free_map_addr( 0x60000000, 0x1c000000 );
-    free_map_addr( 0x600000000000, 0x100000000000 );
+    free_map_addr( 0x60000000, 0x1c000000 - ((random & 0xff) << 16) );
+    free_map_addr( 0x600000000000, (0x100000000000 - ((mem_size_t)random << 8)) & ~granularity_mask );
 }
 
 static void ranges_dump( struct object *obj, int verbose )
@@ -445,7 +435,7 @@ static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_s
     struct memory_view *view;
 
     if (!size) return 0;
-    if (addr & host_page_mask) return 0;
+    if (addr & (process->page_size - 1)) return 0;
     if (addr + size < addr) return 0;  /* overflow */
 
     /* check for overlapping view */
@@ -743,11 +733,12 @@ static int load_data_dir( void *dir, size_t dir_size, size_t va, size_t size, si
 }
 
 /* load EXPORT_DIRECTORY.Name from its section */
-static int load_export_name( char **ret_buf, size_t va, size_t size, size_t align_mask,
+static int load_export_name( char **ret_buf, IMAGE_DATA_DIRECTORY *data, size_t align_mask,
                              int unix_fd, IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
 {
     char *end, buffer[1024];
     IMAGE_EXPORT_DIRECTORY exp;
+    size_t va = data->VirtualAddress, size = data->Size;
     int ret = load_data_dir( &exp, sizeof(exp), va, size, align_mask, unix_fd, sec, nb_sec );
 
     if (ret != sizeof(exp)) return 0;
@@ -761,11 +752,86 @@ static int load_export_name( char **ret_buf, size_t va, size_t size, size_t alig
     return end - buffer;
 }
 
+/* find a resource entry by id */
+static size_t find_resource_id( const IMAGE_RESOURCE_DIRECTORY_ENTRY *entries, unsigned int count,
+                                unsigned int id, int want_dir )
+{
+    for (unsigned int i = 0; i < count; i++)
+        if (entries[i].Id == id && !entries[i].DataIsDirectory == !want_dir)
+            return entries[i].OffsetToDirectory;
+    return 0;
+}
+
+/* find a resource entry in a directory */
+static size_t find_resource_entry( unsigned int id, IMAGE_DATA_DIRECTORY *data,
+                                   size_t offset, size_t align_mask, int unix_fd,
+                                   IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+{
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *entries;
+    IMAGE_RESOURCE_DIRECTORY res;
+    size_t size;
+    int ret;
+
+    if (offset >= data->Size) return 0;
+    ret = load_data_dir( &res, sizeof(res), data->VirtualAddress + offset, data->Size - offset,
+                         align_mask, unix_fd, sec, nb_sec );
+    if (ret != sizeof(res)) return 0;
+    offset += ret + res.NumberOfNamedEntries * sizeof(*entries);
+    if (offset >= data->Size) return 0;
+    size = res.NumberOfIdEntries * sizeof(*entries);
+    if (!(entries = malloc( size ))) return 0;
+    ret = load_data_dir( entries, size, data->VirtualAddress + offset, data->Size - offset,
+                         align_mask, unix_fd, sec, nb_sec );
+    offset = 0;
+    if (ret >= sizeof(*entries))
+    {
+        unsigned int count = ret / sizeof(*entries);
+        if (!id)  /* try various languages */
+        {
+            if (!(offset = find_resource_id( entries, count, 0x0409, 0 )) &&
+                !(offset = find_resource_id( entries, count, 0x0000, 0 )) &&
+                !entries[0].DataIsDirectory)
+                offset = entries[0].OffsetToData;
+        }
+        else offset = find_resource_id( entries, count, id, 1 );
+    }
+    free( entries );
+    return offset;
+}
+
+/* load the version resource */
+static int load_version_resource( void **ret_buf, IMAGE_DATA_DIRECTORY *data, size_t align_mask,
+                                  int unix_fd, IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
+{
+    IMAGE_RESOURCE_DATA_ENTRY entry;
+    size_t offset;
+    int ret;
+
+    if (!(offset = find_resource_entry( RT_VERSION, data, 0, align_mask, unix_fd, sec, nb_sec ))) return 0;
+    if (!(offset = find_resource_entry( 1, data, offset, align_mask, unix_fd, sec, nb_sec ))) return 0;
+    if (!(offset = find_resource_entry( 0, data, offset, align_mask, unix_fd, sec, nb_sec ))) return 0;
+    if (offset >= data->Size) return 0;
+    ret = load_data_dir( &entry, sizeof(entry), data->VirtualAddress + offset, data->Size - offset,
+                         align_mask, unix_fd, sec, nb_sec );
+    if (ret != sizeof(entry)) return 0;
+    if (!(*ret_buf = malloc( entry.Size + 3 ))) return 0;
+    if ((ret = load_data_dir( *ret_buf, entry.Size, entry.OffsetToData, entry.Size,
+                              align_mask, unix_fd, sec, nb_sec )) > 0)
+    {
+        if (ret % 4) memset( (char *)*ret_buf + ret, 0, 4 - ret % 4 );
+        return (ret + 3) & ~3;
+    }
+    free( *ret_buf );
+    *ret_buf = NULL;
+    return 0;
+}
+
 /* load the CLR header from its section */
-static int load_clr_header( IMAGE_COR20_HEADER *hdr, size_t va, size_t size, size_t align_mask,
+static int load_clr_header( IMAGE_COR20_HEADER *hdr, IMAGE_DATA_DIRECTORY *data, size_t align_mask,
                             int unix_fd, IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
 {
-    int ret = load_data_dir( hdr, sizeof(*hdr), va, size, align_mask, unix_fd, sec, nb_sec );
+    int ret = load_data_dir( hdr, sizeof(*hdr), data->VirtualAddress, data->Size,
+                             align_mask, unix_fd, sec, nb_sec );
 
     if (ret <= 0) return 0;
     if (ret < sizeof(*hdr)) memset( (char *)hdr + ret, 0, sizeof(*hdr) - ret );
@@ -775,11 +841,12 @@ static int load_clr_header( IMAGE_COR20_HEADER *hdr, size_t va, size_t size, siz
 }
 
 /* load the LOAD_CONFIG header from its section */
-static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, size_t va, size_t size, size_t align_mask,
+static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, IMAGE_DATA_DIRECTORY *data, size_t align_mask,
                             int unix_fd, IMAGE_SECTION_HEADER *sec, unsigned int nb_sec )
 {
     unsigned int cfg_size;
-    int ret = load_data_dir( cfg, sizeof(*cfg), va, size, align_mask, unix_fd, sec, nb_sec );
+    int ret = load_data_dir( cfg, sizeof(*cfg), data->VirtualAddress, data->Size,
+                             align_mask, unix_fd, sec, nb_sec );
 
     if (ret <= 0) return 0;
     cfg_size = ret;
@@ -787,6 +854,76 @@ static int load_cfg_header( IMAGE_LOAD_CONFIG_DIRECTORY64 *cfg, size_t va, size_
     if (cfg_size > cfg->Size) cfg_size = cfg->Size;
     if (cfg_size < sizeof(*cfg)) memset( (char *)cfg + cfg_size, 0, sizeof(*cfg) - cfg_size );
     return 1;
+}
+
+/* Madeira ilonly-machine: an IL-only PE32 .NET image without
+ * COMIMAGE_FLAGS_32BITREQUIRED (AnyCPU) is "native ready": upstream runs it as a
+ * process of the NATIVE machine, here ARM64 (map_image_view and the ios child
+ * bring-up read the flag). A native ARM64 process loads its .NET host, mscoree.dll,
+ * from the aarch64 set, and that set has none (Wine Mono has no ARM64 build; the
+ * arm64ec set's and the i386 set's mscoree.dll belong to other machines), so such an
+ * image ended with "mscoree.dll not found, IL-only binary ... cannot be loaded",
+ * c000007b. Without the flag the image keeps its own machine, i386, and runs as a
+ * WoW64 process with the i386 mscoree.dll and Wine Mono, as 32BITREQUIRED .NET
+ * programs already do. The flag is withheld only while the native set has no
+ * mscoree.dll, so a set that gets one runs AnyCPU images natively again.
+ * MADEIRA_ILONLY_WOW64=0 (env or madeira.cfg env. line) restores upstream's flag. */
+
+/* Kill switch, read once: 0 turns the check off. */
+static int ios_ilonly_wow64_enabled( void )
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        char buf[16];
+        const char *v = madeira_cfg_get( "env.MADEIRA_ILONLY_WOW64", buf, sizeof(buf) ) ? buf
+                        : getenv( "MADEIRA_ILONLY_WOW64" );
+        enabled = !(v && !strcmp( v, "0" ));
+    }
+    return enabled;
+}
+
+/* Can the native machine run an IL-only image: is there an mscoree.dll in its set under
+ * one of the WINEDLLPATH directories? 1 when it cannot be told (no path, a native machine
+ * other than ARM64), which is upstream's answer. */
+static int ios_native_has_mscoree( const char *dll_path, unsigned short native )
+{
+    char *copy, *tok, *save = NULL, file[1024];
+    int found = 0;
+
+    if (native != IMAGE_FILE_MACHINE_ARM64 || !dll_path || !*dll_path) return 1;
+    if (!(copy = strdup( dll_path ))) return 1;
+    for (tok = strtok_r( copy, ":", &save ); tok && !found; tok = strtok_r( NULL, ":", &save ))
+        found = snprintf( file, sizeof(file), "%s/aarch64-windows/mscoree.dll", tok ) < (int)sizeof(file) &&
+                access( file, R_OK ) == 0;
+    free( copy );
+    return found;
+}
+
+/* The image flags of an IL-only PE32 image (COMIMAGE_FLAGS_ILONLY seen): upstream's three,
+ * ComPlusNativeReady only while the native machine can run it. */
+static unsigned int ios_ilonly_image_flags( DWORD clr_flags, int native_runs_ilonly )
+{
+    unsigned int flags = IMAGE_FLAGS_ComPlusILOnly;
+
+    if (!(clr_flags & COMIMAGE_FLAGS_32BITREQUIRED) && native_runs_ilonly)
+        flags |= IMAGE_FLAGS_ComPlusNativeReady;
+    if (clr_flags & COMIMAGE_FLAGS_32BITPREFERRED)
+        flags |= IMAGE_FLAGS_ComPlusPrefer32bit;
+    return flags;
+}
+
+/* The first few times the flag is withheld, with the image's CLR flags (the log never had them). */
+static void ios_ilonly_say( DWORD clr_flags, unsigned short machine )
+{
+    static int said;
+
+    if (said++ < 6)
+        fprintf( stderr, "[ilonly-machine] an IL-only PE32 image (CLR flags=%#x, machine=%#x) is not promoted to the "
+                 "native machine %#x: its set has no mscoree.dll, so it runs as its own machine (WoW64) "
+                 "(MADEIRA_ILONLY_WOW64=0 restores the native promotion)\n",
+                 (unsigned int)clr_flags, (unsigned int)machine, (unsigned int)native_machine );
 }
 
 /* retrieve the mapping parameters for an executable (PE) image */
@@ -818,10 +955,10 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
         IMAGE_LOAD_CONFIG_DIRECTORY64 cfg64;
     } cfg;
     off_t pos;
-    int size, has_relocs;
-    int reloc_dir = 0;   /* ml936: directory PRESENCE alone, ignoring RELOCS_STRIPPED */
-    size_t mz_size, clr_va = 0, clr_size = 0, exp_va, exp_size, cfg_va, cfg_size, align_mask;
-    unsigned int i, ret;
+    int size;
+    IMAGE_DATA_DIRECTORY *data_dirs, *exp_dir, *res_dir, *cfg_dir, *clr_dir, *rel_dir;
+    size_t mz_size, align_mask;
+    unsigned int i, ret, nb_data_dirs;
 
     /* load the headers */
 
@@ -830,10 +967,11 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     if (size < sizeof(mz.dos)) return STATUS_INVALID_IMAGE_NOT_MZ;
     if (mz.dos.e_magic != IMAGE_DOS_SIGNATURE) return STATUS_INVALID_IMAGE_NOT_MZ;
     mz_size = size;
-    pos = mz.dos.e_lfanew;
+    pos = (unsigned int)mz.dos.e_lfanew;
+    if (pos >= RTL_IMAGE_MAX_DOS_HEADER) return STATUS_INVALID_IMAGE_PROTECT;
 
     size = pread( unix_fd, &nt, sizeof(nt), pos );
-    if (size < sizeof(nt.Signature) + sizeof(nt.FileHeader)) return STATUS_INVALID_IMAGE_PROTECT;
+    if (size < (int)(sizeof(nt.Signature) + sizeof(nt.FileHeader))) return STATUS_INVALID_IMAGE_PROTECT;
     if (size < sizeof(nt)) memset( (char *)&nt + size, 0, sizeof(nt) - size );
     if (nt.Signature != IMAGE_NT_SIGNATURE)
     {
@@ -859,16 +997,6 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
             if (!(nt.opt.hdr32.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
                 return STATUS_INVALID_IMAGE_FORMAT;
         }
-        if (nt.opt.hdr32.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
-        {
-            clr_va = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress;
-            clr_size = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size;
-        }
-        exp_va = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exp_size = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-        cfg_va = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
-        cfg_size = nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-
         mapping->image.base            = nt.opt.hdr32.ImageBase;
         mapping->image.entry_point     = nt.opt.hdr32.AddressOfEntryPoint;
         mapping->image.map_size        = nt.opt.hdr32.SizeOfImage;
@@ -886,11 +1014,8 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
                                           nt.opt.hdr32.SectionAlignment & page_mask);
         mapping->image.header_size     = nt.opt.hdr32.SizeOfHeaders;
         mapping->image.checksum        = nt.opt.hdr32.CheckSum;
-
-        reloc_dir  = (nt.opt.hdr32.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC &&
-                      nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress &&
-                      nt.opt.hdr32.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size);
-        has_relocs = (reloc_dir && !(nt.FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED));
+        nb_data_dirs                   = nt.opt.hdr32.NumberOfRvaAndSizes;
+        data_dirs                      = nt.opt.hdr32.DataDirectory;
         break;
 
     case IMAGE_NT_OPTIONAL_HDR64_MAGIC:
@@ -907,16 +1032,6 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
             if (!(nt.opt.hdr64.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE))
                 return STATUS_INVALID_IMAGE_FORMAT;
         }
-        if (nt.opt.hdr64.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
-        {
-            clr_va = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].VirtualAddress;
-            clr_size = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR].Size;
-        }
-        exp_va = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exp_size = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-        cfg_va = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
-        cfg_size = nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-
         mapping->image.base            = nt.opt.hdr64.ImageBase;
         mapping->image.entry_point     = nt.opt.hdr64.AddressOfEntryPoint;
         mapping->image.map_size        = nt.opt.hdr64.SizeOfImage;
@@ -934,16 +1049,23 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
                                           nt.opt.hdr64.SectionAlignment & page_mask);
         mapping->image.header_size     = nt.opt.hdr64.SizeOfHeaders;
         mapping->image.checksum        = nt.opt.hdr64.CheckSum;
-
-        reloc_dir  = (nt.opt.hdr64.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC &&
-                      nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress &&
-                      nt.opt.hdr64.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size);
-        has_relocs = (reloc_dir && !(nt.FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED));
+        nb_data_dirs                   = nt.opt.hdr64.NumberOfRvaAndSizes;
+        data_dirs                      = nt.opt.hdr64.DataDirectory;
         break;
 
     default:
         return STATUS_INVALID_IMAGE_FORMAT;
     }
+
+#define GET_DATA_DIR(dir) \
+    (dir < nb_data_dirs && data_dirs[dir].VirtualAddress && data_dirs[dir].Size ? &data_dirs[dir] : NULL)
+
+    exp_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_EXPORT );
+    res_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_RESOURCE );
+    cfg_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
+    clr_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR );
+    rel_dir = GET_DATA_DIR( IMAGE_DIRECTORY_ENTRY_BASERELOC );
+#undef GET_DATA_DIR
 
     mapping->image.is_hybrid     = 0;
     mapping->image.padding       = 0;
@@ -955,7 +1077,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     mapping->image.zerobits      = 0; /* FIXME */
     mapping->image.file_size     = file_size;
     mapping->image.image_flags   = 0;
-    mapping->image.loader_flags  = clr_va && clr_size;
+    mapping->image.loader_flags  = !!clr_dir;
     mapping->image.wine_builtin  = (mz_size == sizeof(mz) &&
                                     !memcmp( mz.buffer, builtin_signature, sizeof(builtin_signature) ));
     mapping->image.wine_fakedll  = (mz_size == sizeof(mz) &&
@@ -964,11 +1086,12 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     if (mapping->image.alignment & page_mask)
         mapping->image.image_flags |= IMAGE_FLAGS_ImageMappedFlat;
     else if ((mapping->image.dll_charact & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) &&
-             (has_relocs || mapping->image.contains_code) && !(clr_va && clr_size))
+             !(mapping->image.image_charact & IMAGE_FILE_RELOCS_STRIPPED) &&
+             (rel_dir || mapping->image.contains_code) && !clr_dir)
         mapping->image.image_flags |= IMAGE_FLAGS_ImageDynamicallyRelocated;
     /* ml936: an image whose preferred base is below PE_LOW_BASE_FLOOR can never
      * be mapped there -- for it the choice is not "preferred base or relocated",
-     * it is "relocated or cannot load at all". Gate on reloc_dir, NOT has_relocs:
+     * it is "relocated or cannot load at all". Gate on rel_dir (11.22: directory presence alone), NOT on RELOCS_STRIPPED:
      * RELOCS_STRIPPED images are exactly the interesting case, and moving one
      * leaves its uncovered absolute addresses pointing at the preferred base.
      * That is deliberate and it is SAFE, because ml938 registers the vacated
@@ -981,7 +1104,7 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
      * must not be forced through the session-wide sub-floor relocation, which
      * would let two 32-bit processes re-point each other's images.  Sections
      * created by 64-bit processes keep the upstream rule. */
-    else if (reloc_dir && mapping->image.base && mapping->image.base < PE_LOW_BASE_FLOOR &&
+    else if (rel_dir && mapping->image.base && mapping->image.base < PE_LOW_BASE_FLOOR &&
              !(nt.opt.hdr32.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
                current && ios_process_is_wow64( current->process )))
     {
@@ -1017,25 +1140,32 @@ static unsigned int get_image_params( struct mapping *mapping, file_pos_t file_s
     }
 
     if (mapping->image.wine_builtin || mapping->image.wine_fakedll)
-        mapping->exp_len = load_export_name( &mapping->exp_name, exp_va, exp_size, align_mask,
-                                             unix_fd, sec, nt.FileHeader.NumberOfSections );
+    {
+        if (exp_dir) mapping->exp_len = load_export_name( &mapping->exp_name, exp_dir, align_mask,
+                                                          unix_fd, sec, nt.FileHeader.NumberOfSections );
+    }
+    else if (res_dir)
+        mapping->ver_len = load_version_resource( &mapping->ver_res, res_dir, align_mask,
+                                                  unix_fd, sec, nt.FileHeader.NumberOfSections );
 
-    if (load_clr_header( &clr, clr_va, clr_size, align_mask,
-                         unix_fd, sec, nt.FileHeader.NumberOfSections ) &&
+    if (clr_dir &&
+        load_clr_header( &clr, clr_dir, align_mask, unix_fd, sec, nt.FileHeader.NumberOfSections ) &&
         (clr.Flags & COMIMAGE_FLAGS_ILONLY))
     {
         mapping->image.image_flags |= IMAGE_FLAGS_ComPlusILOnly;
         if (nt.opt.hdr32.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
         {
-            if (!(clr.Flags & COMIMAGE_FLAGS_32BITREQUIRED))
-                mapping->image.image_flags |= IMAGE_FLAGS_ComPlusNativeReady;
-            if (clr.Flags & COMIMAGE_FLAGS_32BITPREFERRED)
-                mapping->image.image_flags |= IMAGE_FLAGS_ComPlusPrefer32bit;
+            /* Madeira ilonly-machine: ComPlusNativeReady only while the native machine has an mscoree.dll */
+            int native_ilonly = !ios_ilonly_wow64_enabled() ||
+                                ios_native_has_mscoree( getenv( "WINEDLLPATH" ), native_machine );
+            mapping->image.image_flags |= ios_ilonly_image_flags( clr.Flags, native_ilonly );
+            if (!native_ilonly && !(clr.Flags & COMIMAGE_FLAGS_32BITREQUIRED))
+                ios_ilonly_say( clr.Flags, nt.FileHeader.Machine );
         }
     }
 
-    if (load_cfg_header( &cfg.cfg64, cfg_va, cfg_size, align_mask,
-                         unix_fd, sec, nt.FileHeader.NumberOfSections ))
+    if (cfg_dir && load_cfg_header( &cfg.cfg64, cfg_dir, align_mask,
+                                    unix_fd, sec, nt.FileHeader.NumberOfSections ))
     {
         if (nt.opt.hdr32.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
             mapping->image.is_hybrid = !!cfg.cfg32.CHPEMetadataPointer;
@@ -1087,52 +1217,38 @@ static unsigned int get_mapping_flags( obj_handle_t handle, unsigned int flags )
     return 0;
 }
 
-
-static struct mapping *create_mapping( struct object *root, const struct unicode_str *name,
-                                       unsigned int attr, mem_size_t size, unsigned int flags,
-                                       obj_handle_t handle, unsigned int file_access,
-                                       const struct security_descriptor *sd )
+static bool mapping_init( struct object *obj, const void *init_data )
 {
-    struct mapping *mapping;
-    struct file *file;
-    struct fd *fd;
+    struct mapping *mapping = (struct mapping *)obj;
+    const struct mapping_init_data *data = init_data;
     int unix_fd;
     struct stat st;
 
-    if (!(mapping = create_named_object( root, &mapping_ops, name, attr, sd )))
-        return NULL;
-    if (get_error() == STATUS_OBJECT_NAME_EXISTS)
-        return mapping;  /* Nothing else to do */
-
-    mapping->size        = size;
+    mapping->size        = data->size;
+    mapping->flags       = data->flags;
     mapping->fd          = NULL;
     mapping->shared      = NULL;
     mapping->committed   = NULL;
     mapping->exp_name    = NULL;
+    mapping->ver_res     = NULL;
     mapping->exp_len     = 0;
+    mapping->ver_len     = 0;
 
-    if (!(mapping->flags = get_mapping_flags( handle, flags ))) goto error;
-
-    if (handle)
+    if (data->fd)
     {
         const unsigned int sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         unsigned int mapping_access = FILE_MAPPING_ACCESS;
 
-        if (!(file = get_file_obj( current->process, handle, file_access ))) goto error;
-        fd = get_obj_fd( (struct object *)file );
-
         /* file sharing rules for mappings are different so we use magic the access rights */
-        if (flags & SEC_IMAGE) mapping_access |= FILE_MAPPING_IMAGE;
-        else if (file_access & FILE_WRITE_DATA) mapping_access |= FILE_MAPPING_WRITE;
+        if (data->flags & SEC_IMAGE) mapping_access |= FILE_MAPPING_IMAGE;
+        else if (data->file_access & FILE_WRITE_DATA) mapping_access |= FILE_MAPPING_WRITE;
 
-        if (!(mapping->fd = get_fd_object_for_mapping( fd, mapping_access, sharing )))
+        if (!(mapping->fd = get_fd_object_for_mapping( data->fd, mapping_access, sharing )))
         {
-            mapping->fd = dup_fd_object( fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
+            mapping->fd = dup_fd_object( data->fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
             if (mapping->fd) set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
         }
-        release_object( file );
-        release_object( fd );
-        if (!mapping->fd) goto error;
+        if (!mapping->fd) return false;
 
         if ((unix_fd = get_unix_fd( mapping->fd )) == -1) goto error;
         if (fstat( unix_fd, &st ) == -1)
@@ -1140,7 +1256,7 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
             file_set_error();
             goto error;
         }
-        if (flags & SEC_IMAGE)
+        if (data->flags & SEC_IMAGE)
         {
             unsigned int err;
             /* Madeira: an x64 LuaJIT that needs memory below 2 GB is mapped from
@@ -1161,7 +1277,7 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
                 else if (compat) release_object( compat );
             }
             err = get_image_params( mapping, st.st_size, unix_fd );
-            if (!err) return mapping;
+            if (!err) return true;
             set_error( err );
             goto error;
         }
@@ -1175,7 +1291,7 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
         }
         else if (st.st_size < mapping->size)
         {
-            if (!(file_access & FILE_WRITE_DATA) || mapping->size >> 54 /* ntfs limit */)
+            if (!(data->file_access & FILE_WRITE_DATA) || mapping->size >> 54 /* ntfs limit */)
             {
                 set_error( STATUS_SECTION_TOO_BIG );
                 goto error;
@@ -1188,9 +1304,9 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
         if (!mapping->size)
         {
             set_error( STATUS_INVALID_PARAMETER );
-            goto error;
+            return false;
         }
-        if ((flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) goto error;
+        if ((data->flags & SEC_RESERVE) && !(mapping->committed = create_ranges())) return false;
         mapping->size = round_size( mapping->size, page_mask );
         if ((unix_fd = create_temp_file( mapping->size )) == -1) goto error;
         if (!(mapping->fd = create_anonymous_fd( &mapping_fd_ops, unix_fd, &mapping->obj,
@@ -1203,48 +1319,24 @@ static struct mapping *create_mapping( struct object *root, const struct unicode
          * get the server round-trip back. */
         allow_fd_caching( mapping->fd );
     }
-    return mapping;
+    return true;
 
  error:
-    release_object( mapping );
-    return NULL;
+    if (mapping->fd) release_object( mapping->fd );
+    if (mapping->committed) release_object( mapping->committed );
+    if (mapping->shared) release_object( mapping->shared );
+    return false;
 }
 
 /* create a read-only file mapping for the specified fd */
-struct mapping *create_fd_mapping( struct object *root, const struct unicode_str *name,
+struct mapping *create_fd_mapping( struct object *root, struct unicode_str name,
                                    struct fd *fd, unsigned int attr, const struct security_descriptor *sd )
 {
-    struct mapping *mapping;
-    int unix_fd;
-    struct stat st;
+    struct mapping_init_data data = { .fd = fd, .flags = SEC_FILE, .file_access = FILE_READ_DATA };
+    struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+                                    .attr = attr, .sd = sd, .init_data = &data };
 
-    if (!(mapping = create_named_object( root, &mapping_ops, name, attr, sd ))) return NULL;
-    if (get_error() == STATUS_OBJECT_NAME_EXISTS) return mapping;  /* Nothing else to do */
-
-    mapping->shared    = NULL;
-    mapping->committed = NULL;
-    mapping->exp_name  = NULL;
-    mapping->exp_len   = 0;
-    mapping->flags     = SEC_FILE;
-    mapping->fd        = (struct fd *)grab_object( fd );
-    set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
-
-    if ((unix_fd = get_unix_fd( mapping->fd )) == -1) goto error;
-    if (fstat( unix_fd, &st ) == -1)
-    {
-        file_set_error();
-        goto error;
-    }
-    if (!(mapping->size = st.st_size))
-    {
-        set_error( STATUS_MAPPED_FILE_SIZE_ZERO );
-        goto error;
-    }
-    return mapping;
-
- error:
-    release_object( mapping );
-    return NULL;
+    return create_named_object( &params );
 }
 
 static struct mapping *get_mapping_obj( struct process *process, obj_handle_t handle, unsigned int access )
@@ -1280,7 +1372,7 @@ int get_view_nt_name( const struct memory_view *view, struct unicode_str *name )
         return 1;
     }
     if (!view->fd) return 0;
-    get_nt_name( view->fd, name );
+    *name = get_nt_name( view->fd );
     return 1;
 }
 
@@ -1305,8 +1397,8 @@ void generate_startup_debug_events( struct process *process )
     /* generate creation events */
     LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
     {
-        if (thread != first_thread)
-            generate_debug_event( thread, DbgCreateThreadStateChange, NULL );
+        if (thread->is_system) continue;
+        if (thread != first_thread) generate_debug_event( thread, DbgCreateThreadStateChange, NULL );
     }
 
     /* generate dll events (in loading order) */
@@ -1340,11 +1432,41 @@ static void mapping_destroy( struct object *obj )
     if (mapping->committed) release_object( mapping->committed );
     if (mapping->shared) release_object( mapping->shared );
     free( mapping->exp_name );
+    free( mapping->ver_res );
 }
 
 static enum server_fd_type mapping_get_fd_type( struct fd *fd )
 {
     return FD_TYPE_FILE;
+}
+
+/* assign a mapping address to an exe image mapping */
+static client_ptr_t assign_exe_map_address( struct mapping *mapping )
+{
+    client_ptr_t start, end;
+    mem_size_t size = round_size( mapping->size, granularity_mask );
+
+    if (mapping->image.base >> 32)
+    {
+        start = 0x7ff600000000;
+        end   = 0x7ff800000000;
+        if (size >= end - start) return 0;
+        end -= size;
+    }
+    else if (mapping->image.base >> 28)
+    {
+        start = 0x10000000;
+        end   = 0x20000000;
+    }
+    else
+    {
+        start = is_machine_64bit( mapping->image.machine ) ? 0x10000 : 0x110000;
+        end   = 0x01000000;
+    }
+    start += ((client_ptr_t)map_random() << 16) % (end - start);
+    start &= ~granularity_mask;
+    set_fd_map_address( mapping->fd, start, 0 );
+    return start;
 }
 
 /* assign a mapping address to a PE image mapping */
@@ -1355,11 +1477,9 @@ static client_ptr_t assign_map_address( struct mapping *mapping )
     struct addr_range *range = (mapping->image.base >> 32) ? &ranges64 : &ranges32;
     mem_size_t size = round_size( mapping->size, granularity_mask );
 
-    if (!(mapping->image.image_charact & IMAGE_FILE_DLL)) return 0;
-
     if ((ret = get_fd_map_address( mapping->fd ))) return ret;
 
-    size += granularity_mask + 1;  /* leave some free space between mappings */
+    if (!(mapping->image.image_charact & IMAGE_FILE_DLL)) return assign_exe_map_address( mapping );
 
     for (i = 0; i < range->count; i++)
     {
@@ -1378,6 +1498,8 @@ void free_map_addr( client_ptr_t base, mem_size_t size )
     unsigned int i;
     client_ptr_t end = base + size;
     struct addr_range *range = (base >> 32) ? &ranges64 : &ranges32;
+
+    if (!size) return;  /* exe mapping */
 
     for (i = 0; i < range->count; i++)
     {
@@ -1416,14 +1538,16 @@ size_t get_page_size(void)
     return host_page_mask + 1;
 }
 
-struct mapping *create_session_mapping( struct object *root, const struct unicode_str *name,
+struct mapping *create_session_mapping( struct object *root, struct unicode_str name,
                                         unsigned int attr, const struct security_descriptor *sd )
 {
-    static const unsigned int access = FILE_READ_DATA | FILE_WRITE_DATA;
     size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
+    struct mapping_init_data data = { .size = round_size( size, host_page_mask ), .flags = SEC_COMMIT,
+                                      .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
+    struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+                                    .attr = attr, .sd = sd, .init_data = &data };
 
-    size = round_size( size, host_page_mask );
-    return create_mapping( root, name, attr, size, SEC_COMMIT, 0, access, sd );
+    return create_named_object( &params );
 }
 
 void set_session_mapping( struct mapping *mapping )
@@ -1588,14 +1712,17 @@ extern int  ios_usd_time_enabled( void );
 extern void ios_usd_report_alias( void *ptr, size_t size, const char *when );
 #endif
 
-struct object *create_user_data_mapping( struct object *root, const struct unicode_str *name,
+struct object *create_user_data_mapping( struct object *root, struct unicode_str name,
                                         unsigned int attr, const struct security_descriptor *sd )
 {
     void *ptr;
     struct mapping *mapping;
+    struct mapping_init_data data = { .size = sizeof(KUSER_SHARED_DATA), .flags = SEC_COMMIT,
+                                      .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
+    struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+                                    .attr = attr, .sd = sd, .init_data = &data };
 
-    if (!(mapping = create_mapping( root, name, attr, sizeof(KUSER_SHARED_DATA),
-                                    SEC_COMMIT, 0, FILE_READ_DATA | FILE_WRITE_DATA, sd ))) return NULL;
+    if (!(mapping = create_named_object( &params ))) return NULL;
 #ifdef WINE_IOS
     /* ml731c: EVERYTHING here is behind MADEIRA_USD_TIME. The previous attempt put
      * only the risky write behind the switch and left the mapping change beside
@@ -1688,32 +1815,117 @@ static int ws_rgsc_name( const struct unicode_str *name, char *out, size_t cap )
     return 0;
 }
 
+/* Madeira: [map-name] -- every named section a process creates or opens, and what became of it.
+ *
+ * A launcher that shares a block of memory with its service by name failed with "Failed to
+ * allocate shared memory" when the service never mapped it, and the log held no name, no status
+ * and no process for any section: [srv-map] says only that a create failed (no name), an open
+ * that failed was not logged at all, and [sc-shm] knows only the overlay's "rgsc_" names.
+ *
+ *   [map-name] #N create|open "<name, its last 100 characters>" err=XXXXXXXX pid=XXXX tid=XXXX
+ *              [size=N flags=XXXXXXXX] handle=XXXX hits=K
+ *
+ * once per (operation, name, status): the first, 2nd, 4th, 8th and 16th time it happens; 160 lines in
+ * all. Names only, no answer changes. err is the status the call ended with (0 for a new section,
+ * 40000000 for one that existed, c0000034 for an open of a name that is not there). */
+#define WS_MAPNAME_KEYS  160
+#define WS_MAPNAME_LINES 160
+
+static struct { unsigned long long key; unsigned int hits; } ws_mapname_tab[WS_MAPNAME_KEYS];
+static unsigned int ws_mapname_lines;
+
+/* `str`/`len`: the name as the server has it (UTF-16, `len` in BYTES). Printable ASCII, '?' for the rest; the last
+ * `cap - 1` characters when it is longer. Returns the number of characters written. */
+static size_t ws_mapname_ascii( const unsigned short *str, size_t len, char *out, size_t cap )
+{
+    size_t n = len / sizeof(unsigned short), from = 0, i, k = 0;
+
+    if (!cap) return 0;
+    if (n > cap - 1) from = n - (cap - 1);
+    for (i = from; i < n; i++)
+        out[k++] = (str[i] >= 0x20 && str[i] < 0x7f) ? (char)str[i] : '?';
+    out[k] = 0;
+    return k;
+}
+
+/* 1 when this (operation, name, status) is to be printed now; *hits is its count, *line the line number. */
+static int ws_mapname_take( const char *op, const char *name, unsigned int err, unsigned int *hits, unsigned int *line )
+{
+    unsigned long long key = 14695981039346656037ULL;
+    unsigned int i, start, n, l;
+    const char *c;
+
+    for (c = op; *c; c++) key = (key ^ (unsigned char)*c) * 1099511628211ULL;
+    for (c = name; *c; c++) key = (key ^ (unsigned char)*c) * 1099511628211ULL;
+    key = (key ^ err) * 1099511628211ULL;
+    key |= 1;
+    start = (unsigned int)(key % WS_MAPNAME_KEYS);
+    for (i = 0; i < WS_MAPNAME_KEYS; i++)
+    {
+        unsigned int s = (start + i) % WS_MAPNAME_KEYS;
+        unsigned long long cur = __atomic_load_n( &ws_mapname_tab[s].key, __ATOMIC_RELAXED );
+
+        if (!cur && __atomic_compare_exchange_n( &ws_mapname_tab[s].key, &cur, key, 0, __ATOMIC_RELAXED,
+                                                 __ATOMIC_RELAXED )) cur = key;
+        if (cur != key) continue;
+        n = __atomic_add_fetch( &ws_mapname_tab[s].hits, 1, __ATOMIC_RELAXED );
+        *hits = n;
+        if (n > 16 || (n & (n - 1)) != 0) return 0;
+        l = __atomic_fetch_add( &ws_mapname_lines, 1, __ATOMIC_RELAXED );
+        *line = l + 1;
+        return l < WS_MAPNAME_LINES;
+    }
+    return 0;   /* the table is full of other kinds */
+}
+
+static void ws_map_name_log( const char *op, const struct unicode_str *name, unsigned int err,
+                             unsigned long long size, unsigned int flags, int has_size, obj_handle_t handle )
+{
+    char nm[104], extra[48];
+    unsigned int hits = 0, line = 0;
+
+    if (!name || !name->len) return;
+    ws_mapname_ascii( (const unsigned short *)name->str, name->len, nm, sizeof(nm) );
+    if (!ws_mapname_take( op, nm, err, &hits, &line )) return;
+    extra[0] = 0;
+    if (has_size) snprintf( extra, sizeof(extra), " size=%llu flags=%08x", size, flags );
+    ws_log("[map-name] #%u %s \"%s\" err=%08x pid=%04x tid=%04x%s handle=%04x hits=%u\n",
+           line, op, nm, err, current->process->id, current->id, extra, (unsigned int)handle, hits);
+}
+
 DECL_HANDLER(create_mapping)
 {
-    struct object *root;
-    struct mapping *mapping;
-    struct unicode_str name;
-    const struct security_descriptor *sd;
-    const struct object_attributes *objattr = get_req_object_attributes( &sd, &name, &root );
+    struct file *file = NULL;
+    struct mapping_init_data data = { .size = req->size, .file_access = req->file_access };
+    struct object_params params = { .ops = &mapping_ops, .access = req->access, .init_data = &data };
 
-    if (!objattr) return;
+    if (!get_req_object_attributes( &params )) return;
 
-    if ((mapping = create_mapping( root, &name, objattr->attributes, req->size, req->flags,
-                                   req->file_handle, req->file_access, sd )))
+    if (!(data.flags = get_mapping_flags( req->file_handle, req->flags )))
     {
-        if (get_error() == STATUS_OBJECT_NAME_EXISTS)
-            reply->handle = alloc_handle( current->process, &mapping->obj, req->access, objattr->attributes );
-        else
-            reply->handle = alloc_handle_no_access_check( current->process, &mapping->obj,
-                                                          req->access, objattr->attributes );
-        release_object( mapping );
+        if (params.root) release_object( params.root );
+        return;
     }
-    else ws_log("[srv-map] create_mapping FAILED err=%08x flags=%08x size=%llu pid=%04x\n",
-                get_error(), req->flags, (unsigned long long)req->size, current->process->id);
+    if (req->file_handle)
+    {
+        if (!(file = get_file_obj( current->process, req->file_handle, req->file_access )))
+        {
+            if (params.root) release_object( params.root );
+            return;
+        }
+        data.fd = get_obj_fd( (struct object *)file );
+    }
+
+    reply->handle = create_named_obj_handle( current->process, &params );
+
+    if (!reply->handle)
+        ws_log("[srv-map] create_mapping FAILED err=%08x flags=%08x size=%llu pid=%04x\n",
+               get_error(), req->flags, (unsigned long long)req->size, current->process->id);
+    ws_map_name_log( "create", &params.name, get_error(), req->size, req->flags, 1, reply->handle );
     {
         static int rgsc_n;
         char nm[160];
-        if (rgsc_n < 32 && ws_rgsc_name( &name, nm, sizeof(nm) ))
+        if (rgsc_n < 32 && ws_rgsc_name( &params.name, nm, sizeof(nm) ))
         {
             rgsc_n++;
             ws_log("[sc-shm] create_mapping \"%s\" size=%llu flags=%08x pid=%04x -> handle=%04x err=%08x\n",
@@ -1722,7 +1934,9 @@ DECL_HANDLER(create_mapping)
         }
     }
 
-    if (root) release_object( root );
+    if (file) release_object( file );
+    if (data.fd) release_object( data.fd );
+    if (params.root) release_object( params.root );
 }
 
 /* open a handle to a mapping */
@@ -1731,7 +1945,8 @@ DECL_HANDLER(open_mapping)
     struct unicode_str name = get_req_unicode_str();
 
     reply->handle = open_object( current->process, req->rootdir, req->access,
-                                 &mapping_ops, &name, req->attributes );
+                                 &mapping_ops, name, req->attributes );
+    ws_map_name_log( "open", &name, get_error(), 0, 0, 0, reply->handle );
     {
         static int rgsc_n;
         char nm[160];
@@ -1756,17 +1971,23 @@ DECL_HANDLER(get_mapping_info)
 
     if (mapping->flags & SEC_IMAGE)
     {
-        struct unicode_str name = { NULL, 0 };
+        struct unicode_str name = mapping->fd ? get_nt_name( mapping->fd ) : empty_str;
         data_size_t size;
         void *data;
 
-        if (mapping->fd) get_nt_name( mapping->fd, &name );
-        reply->total = sizeof(struct pe_image_info) + name.len + mapping->exp_len;
-        size = min( reply->total, get_reply_max_size() );
+        size = reply->total = sizeof(struct pe_image_info) + mapping->ver_len + name.len + mapping->exp_len;
+        if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len + name.len;
+        if (size > get_reply_max_size()) size = sizeof(struct pe_image_info) + mapping->ver_len;
+        if (size > get_reply_max_size()) size = sizeof(struct pe_image_info);
         if ((data = set_reply_data_size( size )))
         {
             data = mem_append( data, &mapping->image, min( sizeof(struct pe_image_info), size ));
-            if (size >= sizeof(struct pe_image_info) + name.len)
+            if (size >= sizeof(struct pe_image_info) + mapping->ver_len)
+            {
+                data = mem_append( data, mapping->ver_res, mapping->ver_len );
+                reply->ver_len = mapping->ver_len;
+            }
+            if (size >= sizeof(struct pe_image_info) + mapping->ver_len + name.len)
             {
                 data = mem_append( data, name.str, name.len );
                 reply->name_len = name.len;
@@ -1818,6 +2039,18 @@ DECL_HANDLER(map_view)
     }
 
     if (!(mapping = get_mapping_obj( current->process, req->mapping, req->access ))) return;
+
+    /* section-view-grow (credit in build/ntdll-unix/virtual_ios.c): the client extended the file to cover a MEM_RESERVE view, so the
+     * section's size follows the file. A request that fits the section as recorded is judged as before. */
+    if (!(mapping->flags & SEC_IMAGE) && mapping->fd && req->start + req->size >= req->start &&
+        req->start + req->size > round_size( mapping->size, page_mask ))
+    {
+        int unix_fd = get_unix_fd( mapping->fd );
+        struct stat st;
+        if (unix_fd == -1) clear_error();
+        else if (!fstat( unix_fd, &st ) && S_ISREG( st.st_mode ) && (mem_size_t)st.st_size > mapping->size)
+            mapping->size = st.st_size;
+    }
 
     if ((mapping->flags & SEC_IMAGE) ||
         req->start >= mapping->size ||
@@ -1879,8 +2112,11 @@ DECL_HANDLER(map_image_view)
         if (add_process_view( current, view ))
         {
             current->entry_point = view->base + req->entry;
-            current->process->machine = (view->image.image_flags & IMAGE_FLAGS_ComPlusNativeReady) ?
-                                         native_machine : req->machine;
+            if (view->image.image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+                current->process->machine = is_machine_64bit( native_machine )
+                    ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+            else
+                current->process->machine = req->machine;
         }
 
         if (view->base != (mapping->image.map_addr ? mapping->image.map_addr : mapping->image.base) + req->offset)

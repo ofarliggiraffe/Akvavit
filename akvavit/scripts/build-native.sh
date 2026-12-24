@@ -60,4 +60,4 @@ python3 "$M/tools/build/runtime-components.py" verify all
 
 # StikJIT and its idevice library from source, in place of Madeira's prebuilt copy.
 "$ROOT/akvavit/scripts/build-stikjit.sh"
-echo "Native build done. Build the \"Madeira\" scheme in Xcode for your device."
+echo "Native build done. Build the \"Akvavit\" scheme in Xcode for your device."

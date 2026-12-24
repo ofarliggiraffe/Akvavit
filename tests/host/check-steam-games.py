@@ -51,9 +51,11 @@ require(games.startswith('// SPDX-License-Identifier: GPL-3.0-or-later\n// Copyr
 require('/* SteamGames.swift in Sources */,' in project and 'path = "SteamGames.swift"' in project,
         'SteamGames.swift is built by the Xcode project')
 content_view = (app / 'ContentView.swift').read_text()
-require('SteamGamesSection(search: search, layout: layout, sort: sort, width: viewport.size.width,\n'
-        '                                      part: .installed, open: { selected = $0 })' in library,
-        "Library: the Steam section is in the library and opens the library's Game details page")
+# One UI (Nov 10): a store's games are on its page in the Stores tab (NewLook.swift), and a game
+# opens the game's page pushed in that tab.
+newlook_ui = (app / 'NewLook.swift').read_text()
+require('case .steam: SteamGamesSection(search: "", layout: "cards", width: width, part: .all, open: open)' in newlook_ui,
+        "Stores: the Steam page lists Steam's games and opens the game's page")
 require('MadeiraDock.games(drive: drive)' in games and 'let drive = MadeiraDock.drive' in games,
         "the section lists exactly what Dock's own discovery finds")
 # Game details: a Steam game is a library entry (its per-game settings) with a Steam section.
@@ -68,11 +70,12 @@ require('SteamGameSheet(appID: selection.id) { entry in' in games and 'open(entr
         'Open presents the Game details page after the download sheet closes')
 run_body = owned_source[owned_source.index('    private func run(_ appID: Int) async {'):]
 run_body = run_body[:run_body.index('\n    }\n')]
-require(run_body.index('try await downloader.install(') < run_body.index('LibraryModel.shared.upsertSteam(') < run_body.index('} catch {'),
+require(run_body.index('try await downloader.install(') < run_body.index('LibraryModel.shared.upsertSteam(') < run_body.index('\n        } catch {'),   # run()'s own catch, not the one around the DLC read
         'a finished download (record written) gets its library entry; a failed or paused one does not')
 require('LibraryModel.shared.removeSteam(appID: game.id)' in owned_source[owned_source.index('func uninstall(_ game: DockGame)'):],
         "Uninstall removes the game's library entry with its files")
-detail = library[library.index('struct LibraryDetail: View {'):library.index('struct FPSChoice: View {')]
+detail = (library[library.index('struct LibraryDetail: View {'):library.index('struct FPSChoice: View {')]
+          + library[library.index('// MARK: - New look game page'):library.index('// MARK: - New look: the starting screen')])
 steam_section = games[games.index('struct SteamEntrySection'):]
 require('SteamEntrySection(entry: $entry)' in detail and 'if entry.steamAppID != nil {' in detail,
         'Game details: the Steam section for a Steam game')
@@ -81,16 +84,19 @@ for label in ['"Start with"', '"Madeira Dock"', '"Smaller JIT pool (512 MB) for 
               '"Free space where the game is installed"', '"Pause update"', '"Resume update"', '"The game"', '"Program"', '"Choose…"']:
     require(label in steam_section, f'Steam section: {label}')
 for label in ['"Library details"', '"Choose cover image"', '"Use Steam artwork"', '"Display"', '"Resolution"',
-              '"Aspect & scaling"', '"Compatibility & performance"', '"Reduced-precision x87"', '"CPU cores reported"',
+              '"Aspect & scaling"', '"Compatibility & performance"', '"x87 precision"', '"CPU cores reported"',
               '"D3D9 anisotropic filtering"', '"On screen"', '"Performance overlay"', '"Live logs"', '"Touch controls"',
-              '"Control opacity"', '"Control size"', '"Executable"', '"Game details"']:
+              '"Control opacity"', '"Control size"', '"Executable"']:
     require(label in detail, f'Game details: {label}')
-require('if entry.desktop != true && entry.steamAppID == nil {' in detail,
-        "no Launch arguments for a Steam game: Dock starts Steam's own launch option")
-entries_start = library.index('private var entries: [LibraryEntry] {')
-require('$0.steamAppID == nil' in library[entries_start:library.index('var body: some View {', entries_start)],
-        'Steam games are listed in the Steam section only, not also under Games')
-# A card's pills: an installed game shows a library game's (32-bit or 64-bit, graphics API, size), no
+require('if entry.anisotropyLimit != nil {\n                Picker("D3D9 anisotropic filtering"' in detail,
+        'Game details: D3D9 anisotropic filtering only for a game that already has a limit (to set it back)')
+# #461: every library entry but the Desktop has Launch arguments, Steam games too.
+require('if entry.desktop != true {\n            Section {\n                TextField("Launch arguments"' in detail,
+        'Launch arguments for every entry but the Desktop, Steam games included (#461)')
+added = newlook_ui[newlook_ui.index('@MainActor static func added() -> [LibraryEntry] {'):]
+require('entry.steamAppID == nil' in added[:added.index('\n    }\n')],
+        'Steam games are listed on the Steam page only, not also under Other games')
+# A card's pills: an installed game shows a library game's (its size), no
 # "Madeira Dock" or "Steam" pill; "Update" joins them; any other state keeps its own pill.
 cell = games[games.index('struct SteamGameCell: View {'):games.index('/// Progress, speed and the state of one download.')]
 require('@ViewBuilder private func pills(_ status: SteamGamesRules.Status, _ entry: LibraryEntry?) -> some View {' in cell and
@@ -100,12 +106,13 @@ require('@ViewBuilder private func pills(_ status: SteamGamesRules.Status, _ ent
         '"Madeira Dock"' not in rules and '"Steam"' not in rules,
         "an installed game's card shows the library pills (and Update), any other state its own pill, in all three "
         "layouts (dense list, list, grid); no Dock or Steam pill")
-badges = library[library.index('struct LibraryBadges: View {'):library.index('struct LibraryStatus: View {')]
+badges = library[library.index('struct LibraryBadges: View {'):]
+badges = badges[:badges.index('\nstruct ', 10)]
 # The pills' texts are one rule (LibraryBadges.formatTexts, also the zoomable grid's measured labels).
-require(badges.index('texts.append("\\(entry.bits)-bit")') < badges.index('LibraryRendererBadge.compact(entry.graphicsAPI)') <
-        badges.index('if let note { texts.append(note) }') and
+# No bitness or graphics API pill: both were read from the program before it ran and were often wrong.
+require('entry.bits' not in badges and 'graphicsAPI' not in badges and 'if let note { texts.append(note) }' in badges and
         badges.index('ForEach(Self.formatTexts(entry, note: note)') < badges.index('private var size'),
-        'the pills in order: bits, graphics API, Update, then the size')
+        'the pills: no bitness or graphics API pill; Update, then the size')
 require('await library.refreshSteamMetadata(game, title: item.name)' in cell and 'if status.showsFormat, let game = item.installed' in cell,
         "an installed game's card reads its format through its library entry")
 steam_meta = library[library.index('    func refreshSteamMetadata('):]
@@ -285,6 +292,42 @@ func record(_ appID: Int, _ name: String, _ folder: String, flags: Int) -> Strin
             return SteamOwnedGame(SteamAppInfo.parse(appID: UInt32(id), from: Data(vdf.utf8))!)
         }
         let owned = [own(4242, "Fixture Game"), own(5001, "Beta"), own(5000, "Alpha"), own(5002, "Gamma")]
+
+        // Owned DLC (SteamDLC): its depots come along only when chosen, by the game's own rules.
+        let dlcGameVDF = "\"appinfo\" { \"common\" { \"name\" \"DLC Host\" \"type\" \"Game\" \"oslist\" \"windows\" } " +
+            "\"extended\" { \"listofdlc\" \"7101, 7102,7103,0,x\" } \"config\" { \"installdir\" \"DLC Host\" } " +
+            "\"depots\" { \"7001\" { \"manifests\" { \"public\" { \"gid\" \"1\" \"download\" \"10\" } } } " +
+            "\"7002\" { \"dlcappid\" \"7101\" \"manifests\" { \"public\" { \"gid\" \"2\" \"download\" \"20\" \"size\" \"25\" } } } " +
+            "\"7003\" { \"dlcappid\" \"7101\" \"config\" { \"language\" \"german\" } \"manifests\" { \"public\" { \"gid\" \"3\" } } } " +
+            "\"7004\" { \"dlcappid\" \"7104\" \"manifests\" { \"public\" { \"gid\" \"4\" \"download\" \"40\" } } } " +
+            "\"branches\" { \"public\" { \"buildid\" \"9\" } } } }"
+        var dlcHost = SteamAppInfo.parse(appID: 7000, from: Data(dlcGameVDF.utf8))!
+        func dlcApp(_ id: UInt32, _ name: String, parent: UInt32?) -> SteamAppInfo {
+            let p = parent.map { "\"parent\" \"\($0)\"" } ?? ""
+            return SteamAppInfo.parse(appID: id, from: Data("\"appinfo\" { \"common\" { \"name\" \"\(name)\" \"type\" \"DLC\" \(p) } }".utf8))!
+        }
+        require(dlcHost.dlcList == [7101, 7102, 7103] && dlcHost.knownDLC == [7101, 7102, 7103, 7104], "the DLC an app lists and its depots name: \(dlcHost.knownDLC)")
+        require(dlcHost.installDepots().map(\.depotID) == [7001], "no DLC licensed: the game's own depots only")
+        require(dlcHost.downloadSize(for: "windows") == 10, "the game's size leaves DLC out")
+        require(dlcHost.dlcDepots(7101, language: "english").map(\.depotID) == [7002], "a DLC's depots follow the game's language rule")
+        require(dlcHost.installDepots(language: "english", ownedDLC: [7002, 7004]).map(\.depotID) == [7001, 7002, 7004], "licensed DLC depots come along")
+        dlcHost.dlcOff = [7104]
+        require(dlcHost.installDepots(language: "english", ownedDLC: [7002, 7004]).map(\.depotID) == [7001, 7002], "a DLC turned off is left out")
+        require(dlcHost.depotSelectionSummary(language: "english", ownedDLC: [7002, 7004]).contains("7004[-]dlc"), "a turned-off DLC depot is logged as dlc")
+        let ownedDLC: [UInt32: SteamAppInfo] = [7101: dlcApp(7101, "Expansion", parent: 7000), 7102: dlcApp(7102, "Skin Pack", parent: nil),
+                                                7200: dlcApp(7200, "Other Game DLC", parent: 9999)]
+        let dlcGame = SteamOwnedGame(SteamAppInfo.parse(appID: 7000, from: Data(dlcGameVDF.utf8))!, ownedDLC: ownedDLC)
+        require(dlcGame.dlc?.map(\.id) == [7101, 7102], "owned DLC of the game only, by name: \(String(describing: dlcGame.dlc?.map(\.id)))")
+        require(dlcGame.dlc?.first?.downloadBytes == 20 && dlcGame.dlc?.first?.installBytes == 25 && dlcGame.dlc?.last?.depots == [],
+                "sizes per DLC, and a DLC without files has no depots")
+        require(SteamDLC.offApps(7000).isEmpty, "every owned DLC is on by default")
+        require(dlcGame.dlcToDownload(installedDepots: [7001]).map(\.id) == [7101] && dlcGame.dlcToDownload(installedDepots: [7001, 7002]).isEmpty &&
+                dlcGame.dlcToDownload(installedDepots: [7001], installedDLC: [7101]).isEmpty,
+                "an installed game lacking a DLC's depots offers it")
+        SteamDLC.setOn(7101, false, for: 7000)
+        require(SteamDLC.offApps(7000) == [7101] && dlcGame.dlcToDownload(installedDepots: [7001]).isEmpty, "a DLC turned off is not taken or offered")
+        SteamDLC.setOn(7101, true, for: 7000)
+        require(SteamDLC.off(7000).isEmpty, "turning it back on forgets the choice")
         let merged = R.items(installed: found, owned: owned, search: "")
         require(merged.map(\.id) == [4242, 4343, 5000, 5001, 5002], "installed games first, then owned ones, each by name: \(merged.map(\.id))")
         require(merged.first { $0.id == 4242 }.map { $0.installed != nil && $0.owned != nil } == true, "a game both installed and owned is one item")

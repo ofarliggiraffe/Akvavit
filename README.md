@@ -3,8 +3,8 @@
 **This is [Madeira](https://github.com/willfaust/Madeira), by Will Faust and its
 contributors.** Madeira runs Windows PC games on a non-jailbroken iPhone, with
 FEX-Emu, Wine and DXMT. All of that work is theirs. Akvavit is a fork that
-packages Madeira for building and installing on your own iPhone, with a few
-fixes on top. The first target is Railroad Tycoon 3 on an iPhone Duo.
+packages Madeira for building and installing on your own iPhone, with its own
+app and a few fixes on top. The first target is Railroad Tycoon 3 on an iPhone Duo.
 
 Madeira's own README, which explains how it works, is in [MADEIRA.md](MADEIRA.md).
 
@@ -30,29 +30,22 @@ Madeira's own README, which explains how it works, is in [MADEIRA.md](MADEIRA.md
   ships. The build checks that the result has the same public interface as
   the prebuilt one, and lists the licences of every Rust crate inside it in
   the app's `legal` folder.
-- **32-bit OpenGL in Madeira's Wine:** 32-bit programs keep their memory in a
-  separate window on iOS, and Wine's generated OpenGL bridge for them didn't
-  translate their pointers, so Direct3D 8 games (through wined3d) crashed
-  while loading. The generator now emits Madeira's own translation, also for
-  OpenGL context handles and function names. The `wine` submodule points to
-  [Akvavit's Wine](https://github.com/ofarliggiraffe/wine/tree/akvavit) for
-  this.
-- **32-bit games at full speed:**
-  - A program image whose size isn't a multiple of iOS's 16 KB pages no longer
-    ends up in the JIT memory pool, where every write to it was emulated.
-  - "Reduced-precision x87" is on by default for 32-bit games, and can still
-    be switched off per game.
-
-  Railroad Tycoon 3 went from 1–2 to 60 FPS.
-- **16- and 8-bit colour modes** for old DirectDraw games, as on Windows.
-  Railroad Tycoon II needs them to start.
-- **64-bit programs work in a local build** (Madeira issue #423): the C
-  runtimes keep their delay imports.
+- **No log uploads.** Madeira's app sends game logs to its developers unless
+  you turn that off. Akvavit doesn't include that code: logs stay on the
+  iPhone.
+- **Every colour mode at 32, 16 and 8 bits** for old DirectDraw games, as on
+  Windows. Railroad Tycoon II needs them to start.
+- **Shared memory at a fixed address in 32-bit programs**, which Wine's
+  DirectPlay asks for. Anno 1602 needs it to start.
+- **Steam's one-time installs:** Visual C++ installers that come as batch
+  files run, runtimes the app already supplies are skipped, 32-bit games get
+  Microsoft's MFC, and the folders a game's install script copies are copied.
 - **Steam sign-in** survives approving it in the Steam app.
-- **Its own setup screens** for JIT, which leave Madeira's Steam, Dock and
-  Wine Mono pages as they are.
-- **iPhone Duo:** the library's toolbar and tab bar can be tapped on the
-  outer display (Madeira's gamepad handling made them untappable there).
+
+Several earlier fixes are gone, because Madeira 0.3 has its own: 32-bit
+OpenGL, 32-bit program images on iOS's 16 KB pages, the C runtimes' delay
+imports, directory listings with several Windows programs running, and Steam's
+shared redistributables.
 
 Akvavit's own code lives in `akvavit/`. Changes to Madeira's files are kept
 small, so updates from Madeira merge easily.
@@ -62,18 +55,18 @@ Planned:
 - **Older Direct3D and DirectDraw:** open-source wrappers such as d3d8to9 and
   cnc-ddraw, built from source, bundled and applied per game automatically.
 
-## Akvavit's own app (work in progress)
+## The app (work in progress)
 
-`akvavit/Akvavit` is a new app of Akvavit's own, built on Madeira's engine:
-FEX-Emu, Wine and DXMT as Madeira ported them to iOS, with Madeira Dock and
-Madeira's Steam library. It installs next to Madeira's app, which is kept for
-comparison. Its screens are temporary test screens for now: JIT setup, Steam
-sign-in and downloads, and starting games through Dock. Railroad Tycoon II and
-3 run in it, and the picture follows folding and unfolding the iPhone Duo.
+`akvavit/Akvavit` is Akvavit's own app on Madeira 0.3.2's engine: FEX-Emu, Wine
+and DXMT as Madeira ported them to iOS, with Madeira Dock and Madeira's Steam
+library. It has a game library, downloads from Steam and GOG, on-screen controls
+you can design yourself, and settings per game. The picture follows folding
+and unfolding the iPhone Duo.
 
 Akvavit's own code is written for it; Madeira's code is used where it is,
 never copied. [`akvavit/Akvavit/PROVENANCE.md`](akvavit/Akvavit/PROVENANCE.md)
-lists exactly what is Akvavit's and what is Madeira's.
+lists exactly what is Akvavit's and what is Madeira's. Madeira's own app is
+still in `app/`, as Madeira ships it, but Akvavit doesn't build it.
 
 ## Requirements
 
@@ -97,18 +90,11 @@ akvavit/scripts/setup.sh               # hooks, submodules, signing settings
 akvavit/scripts/build-native.sh        # about an hour the first time
 ```
 
-Then build in Xcode, in the Debug configuration (Madeira's docs say Release
-builds have crashed games):
-
-- **Akvavit's own app:** open `akvavit/Akvavit/Akvavit.xcodeproj` (`setup.sh`
-  generates it from `project.yml` with XcodeGen), choose the **Akvavit** scheme
-  and your device. Its bundle ID is `APP_BUNDLE_ID` in `local.config`, or
-  `BUNDLE_ID` with `.app` appended.
-- **Madeira's app:** open `app/Madeira.xcodeproj`, choose the **Madeira** scheme
-  and your device.
-
-Don't use the app's Settings › Signing to re-sign it. It sends your Apple ID
-through third-party servers. A build from Xcode with a paid account is valid
+Then open `akvavit/Akvavit/Akvavit.xcodeproj` in Xcode (`setup.sh` generates it
+from `project.yml` with XcodeGen), choose the **Akvavit** scheme and your
+device, and build in the Debug configuration (Madeira's docs say Release builds
+have crashed games). The bundle ID is `APP_BUNDLE_ID` in `local.config`, or
+`BUNDLE_ID` with `.app` appended. A build signed with a paid account is valid
 for a year.
 
 ## Updating from Madeira
@@ -118,11 +104,12 @@ git fetch upstream
 git merge upstream/main
 ```
 
-If Madeira moved its `wine` submodule, merge Madeira's Wine branch
-(`madeira-lgpl` of `willfaust/wine`) into Akvavit's `akvavit` branch in
-`wine/`. If `dlls/opengl32/unix_thunks.c` conflicts there, take Madeira's
-version and run `akvavit/scripts/regen-opengl-thunks.sh`. Then commit the new
-`wine` pointer here, and rebuild.
+FEX, DXMT and Madeira Dock come from the forks Madeira's `.gitmodules` names,
+at the commits Madeira pins. `wine` points to
+[Akvavit's Wine](https://github.com/ofarliggiraffe/wine/tree/akvavit), whose
+files are now the same as Madeira's: if Madeira moved its pointer, merge that
+commit into the `akvavit` branch in `wine/` and commit the new pointer here.
+Then rebuild.
 
 ## Keeping personal information out
 
@@ -168,12 +155,17 @@ proposing anything to it.
 
 GPL-3.0-or-later, the same as Madeira, including Madeira's
 [Converter Exception](LICENSE-EXCEPTION.md). See [LICENSE](LICENSE) and
-[CONTRIBUTING.md](CONTRIBUTING.md). Commits are signed off under the
+[CONTRIBUTING.md](CONTRIBUTING.md). The engine glue includes parts by BCD under
+GPL version 3 only ([LICENSE-BCD.md](LICENSE-BCD.md)), so a built app as a whole
+is under version 3. Commits are signed off under the
 [Developer Certificate of Origin](https://developercertificate.org/).
 
 ## Credits
 
 All credit for running Windows games on iOS goes to Madeira and its
 contributors (see [MADEIRA.md](MADEIRA.md)), and to the projects it builds on:
-FEX-Emu, Wine, DXMT, StikJIT, StikDebug and idevice. Akvavit is not affiliated
-with Madeira.
+FEX-Emu, Wine, DXMT, StikJIT, StikDebug and idevice.
+
+Includes work from BCD by thebcd69 (https://github.com/thebcd69/bcd-games).
+
+Akvavit is not affiliated with Madeira.

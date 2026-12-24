@@ -207,9 +207,9 @@ check('486: the probe waits for its command buffer, counts an error as not run, 
       'for (i = 0; i < 4; i++) if (tex[i]) NSObject_release(tex[i]);' in probe and 'if (pool) NSObject_release(pool);' in probe and
       'NSObject_retain(cb);' in probe and 'if (cb) NSObject_release(cb);' in probe)
 check('486: no helper kernel (or no probe in it): no exact starts',
-      'd3d12_log("[typed-view] probe: no helper kernel in this build; views start at a 16-byte boundary\\n");\n        return 0;' in probe)
+      'd3d12_log("[typed-view] probe: no helper kernel in this build; views start at the typed-view-align boundary (16 for 4)\\n");\n        return 0;' in probe)
 check('486: probed once, before the first view and outside the view lock',
-      'if (mad_tv_mode() == 4) mad_tv_probe_once(d);' in tbv and
+      'if (mad_tv_exact_on() || mad_tv_mode() == 4) mad_tv_probe_once(d);' in tbv and
       tbv.index('mad_tv_probe_once(d);') < tbv.index('EnterCriticalSection(&d->view_lock);') and
       'if (g_tv_exact < 0) g_tv_exact = mad_tv_probe(d);' in pe)
 check('486: a refused start goes to 16 (from an exact start), else to 64',
@@ -247,9 +247,10 @@ static void d3d12_log(const char *fmt, ...) {
 typedef int64_t LONG64;
 static LONG64 InterlockedExchangeAdd64(volatile LONG64 *p, LONG64 v) { LONG64 o = *p; *p += v; return o; }
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
-struct mad_tvs { LONG64 seen; };
+struct mad_tvs { LONG64 seen; UINT32 k; };
 struct mad_tview { UINT fmt; UINT64 off, num; UINT8 uav, eoff; obj_handle_t tex; UINT64 id, sh_gpu; struct mad_tvs *sh; };
-struct mad_resource { obj_handle_t buffer; void *cpu; UINT64 size, gpu_address; struct mad_tview *tview; unsigned ntview, tview_cap; int heap; };
+struct mad_resource { obj_handle_t buffer; void *cpu; UINT64 size, gpu_address; struct mad_tview *tview; unsigned ntview, tview_cap; int heap;
+                      void *own_mem; unsigned serial; };
 typedef struct mad_resource ID3D12Resource;
 static int released;
 static void ID3D12Resource_Release(ID3D12Resource *r) { (void)r; released++; }
@@ -280,6 +281,7 @@ static int metal_refuses, grow_fails, refuse_unaligned64, refuse_unaligned16;
 static UINT tv_align = 64; static volatile LONG g_tv_fallback, g_tv_eoff_views, g_tv_exact_views, g_tv_eoff_pf[1024];
 static int tv_mode = 64, probes;
 static int mad_tv_mode(void) { return tv_mode; }
+static int g_tv_exact_on = 0; static int mad_tv_exact_on(void) { return g_tv_exact_on; }
 static void mad_tv_probe_once(struct mad_device *d) { (void)d; probes++; }
 /* tv_align 4 stands for the exact start: the element size */
 static UINT mad_tv_align(struct mad_device *d, enum WMTPixelFormat pf, UINT bytes) { (void)d; (void)pf; return tv_align == 4 ? (bytes < 16 ? bytes : 16) : tv_align; }
@@ -322,6 +324,25 @@ static obj_handle_t mad_tvs_view(struct mad_device *d, struct mad_resource *r, s
     *rec = &tvs_rec[tvs_made++ & 7]; (*rec)->seen = g_presents_now;
     return (obj_handle_t)(uintptr_t)ti->gpu_resource_id;
 }
+/* typed-view-rgb32 (R32G32B32 read through a 16-byte-element copy of UPLOAD memory): format 6 is the
+ * harness's RGB32; every view of it here is of a non-UPLOAD buffer, which keeps reason 2 */
+static volatile LONG g_tv_rgb32_other, g_tv_rgb32_views;
+static int mad_tv_rgb32_format(DXGI_FORMAT f, enum WMTPixelFormat *pf) { if (f != 6) return 0; *pf = WMTPixelFormatRGBA32Float; return 1; }
+static obj_handle_t mad_tvs_view_x(struct mad_device *d, struct mad_resource *r, struct WMTTextureInfo *ti,
+                                   UINT64 byte_off, UINT64 num, UINT bytes, UINT dbytes, UINT64 *gpu, struct mad_tvs **rec) {
+    (void)dbytes;
+    return mad_tvs_view(d, r, ti, byte_off, num, bytes, gpu, rec);
+}
+static void mad_tvs_drop(struct mad_tvs *t) { (void)t; }
+static void mad_tvs_touch(struct mad_tvs *t) { t->seen = g_presents_now; }
+/* tv-hash: no table below 32 views; the lookup is then the scan it replaced */
+static unsigned mad_tvh_find(const struct mad_resource *r, UINT fmt, UINT64 off, UINT64 num, UINT uav) {
+    unsigned k;
+    for (k = 0; k < r->ntview; k++)
+        if (r->tview[k].fmt == fmt && r->tview[k].off == off && r->tview[k].num == num && r->tview[k].uav == (UINT8)uav) return k;
+    return r->ntview;
+}
+static void mad_tvh_add(struct mad_resource *r, unsigned k) { (void)r; (void)k; }
 ''' + body('static int mad_typed_buffer_view(struct mad_device *d, struct mad_resource *r, DXGI_FORMAT fmt,') + r'''
 static int bad;
 #define EXPECT(c, what) do { if (!(c)) { printf("FAIL %s\n", what); bad = 1; } else printf("ok   %s\n", what); } while (0)
@@ -614,7 +635,7 @@ static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
 static UINT64 metal_min = 16; static int asked;
 static UINT64 MTLDevice_minimumLinearTextureAlignmentForPixelFormat(void *d, enum WMTPixelFormat pf) { (void)d; (void)pf; asked++; return metal_min; }
 static int g_tv_align = -1, g_tv_exact = -1; static UINT16 g_tv_floor[1024]; static volatile LONG g_tv_said;
-""" + body('static int mad_tv_mode(void) {') + '\n' + body('static UINT mad_tv_align(struct mad_device *d, enum WMTPixelFormat pf, UINT bytes) {') + r"""
+""" + body('static int mad_tv_mode(void) {') + '\nstatic int mad_tv_exact_on(void) { return 0; }\n' + body('static UINT mad_tv_align(struct mad_device *d, enum WMTPixelFormat pf, UINT bytes) {') + r"""
 static int bad;
 #define EXPECT(c, what) do { if (!(c)) { printf("FAIL %s\n", what); bad = 1; } else printf("ok   %s\n", what); } while (0)
 int main(void) {

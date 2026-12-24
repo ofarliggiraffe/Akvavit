@@ -60,7 +60,7 @@ signin_files = {'SteamSignIn.swift', 'SteamSignInView.swift', 'SteamAuthAPI.swif
 # The owned library and downloads (docs/STEAM_LIBRARY.md). SteamError and SteamProtoMessages are shared.
 library_files = {'CMServerList.swift', 'LicenseListBox.swift', 'SteamCMSession.swift', 'SteamConnection.swift', 'SteamMessageCodec.swift',
                  'SteamProtocol.swift', 'SteamSession.swift', 'ContentDecryptor.swift', 'DepotDownloader.swift',
-                 'DepotManifest.swift', 'SteamAppInfo.swift', 'SteamLibraryFetcher.swift', 'AppManifestWriter.swift'}
+                 'DepotManifest.swift', 'SteamLANPeer.swift', 'SteamDownloadRegion.swift', 'SteamAppInfo.swift', 'SteamLibraryFetcher.swift', 'AppManifestWriter.swift'}
 shared_files = {'SteamError.swift', 'SteamProtoMessages.swift'}
 require(signin_files <= {f.name for f in files} <= signin_files | library_files,
         'SwiftSteam holds the sign-in files and, besides them, only the library files (check-steam-library.py lists those)')
@@ -104,7 +104,6 @@ import Foundation
 import FoundationNetworking
 #endif
 enum MadeiraConfig { static func get(_ key: String) -> String? { nil } }
-enum AkvavitSteamRedist { static func depots<App>(of app: App) -> [(depotID: Int, ownerAppID: Int)] { [] } }  // Akvavit: akvavit/App/AkvavitSteamRedist.swift
 enum SteamLog { static func trace(_ m: @autoclosure () -> String) {}; static func event(_ m: String) {} }
 final class SteamTokenStore {
     struct StoredTokens { var accountName: String; var refreshToken: String; var accessToken: String; var steamID: UInt64; var savedAt: Date }
@@ -114,6 +113,15 @@ final class SteamTokenStore {
     }
     func loadTokens() -> StoredTokens? { Self.saved }
     func clearTokens() { Self.saved = nil }
+}
+// steam-multi-account (SteamTokenStore.swift): off here, as by default.
+enum SteamAccounts {
+    static var enabled: Bool { false }
+    static func saved() -> [SteamTokenStore.StoredTokens] { [] }
+    static var savedNames: [String] { [] }
+    static func parkActive(incoming: String) {}
+    static func switchTo(_ name: String) -> Bool { false }
+    static func remove(_ name: String) {}
 }
 '''
 api_source = api.replace('import Foundation\n', 'import Foundation\n#if canImport(FoundationNetworking)\nimport FoundationNetworking\n#endif\n', 1)

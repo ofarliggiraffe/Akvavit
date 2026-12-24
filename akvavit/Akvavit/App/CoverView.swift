@@ -159,7 +159,7 @@ private struct DownloadMark: View {
                 .overlay(alignment: .leading) {
                     GeometryReader { proxy in
                         Capsule().fill(.white)
-                            .frame(width: proxy.size.width * (download.sharedFiles ? 0 : min(max(download.fraction, 0), 1)))
+                            .frame(width: proxy.size.width * min(max(download.fraction, 0), 1))
                     }
                 }
                 .clipShape(.capsule)

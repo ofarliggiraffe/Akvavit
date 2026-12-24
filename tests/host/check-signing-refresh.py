@@ -151,9 +151,9 @@ require('connect_tls_psk_tunnel_native' in install and 'MisagentClient::connect_
 require(all(f'"{feature}"' in cargo for feature in ['remote_pairing', 'tunnel_tcp_stack', 'rsd', 'misagent', 'ring']),
         'idevice is built with the tunnel, RSD and misagent')
 call = block(signing, 'nonisolated private static func install(')
-require('LoopbackProbe.address, devicePort' in call and 'static let devicePort: UInt16 = 49152' in signing
+require('LoopbackProbe.address, devicePort' in call and 'let devicePort = await RemotePairingPort.resolve()' in call
         and 'DispatchQueue.global(' in call and 'madeira_rppairing_string_free(message)' in call,
-        'Madeira installs it at LocalDevVPN\'s address, off the main thread')
+        'Madeira installs it at LocalDevVPN\'s address and the Remote Pairing port this device advertises, off the main thread')
 
 # ------------------------------------------------------------------ when it runs
 refresh = block(signing, 'func refresh(automatic: Bool = false)')
@@ -250,8 +250,18 @@ require('SigningRefresh.swift in Sources' in project and project.count('/* Signi
         'the Xcode project compiles SigningRefresh.swift into the app')
 require('AppleSignIn.swift in Sources' in project and project.count('/* AppleSignIn.swift */') == 3,
         'the Xcode project compiles AppleSignIn.swift into the app')
-require('SigningSettingsSection()' in library and '.modifier(SigningRefreshOffer())' in library,
+# One UI (Nov 10): the long Settings page is gone; Signing is its own Settings page, shown by the switch.
+settings_pages = (app / 'SettingsPages.swift').read_text()
+require('case .signing: SigningSettingsSection()' in settings_pages and '.modifier(SigningRefreshOffer())' in library,
         'the library shows the Signing section, refreshes and offers')
+app_entry = (app / 'MadeiraApp.swift').read_text()
+require('nonisolated static var enabled: Bool { MadeiraConfig.flag("MADEIRA_SIGNING_REFRESH", fallback: false) }' in signing
+        and 'case .signing: return SigningRefresh.enabled' in settings_pages
+        and 'if SigningRefresh.enabled { SigningAccountStore.takeIn() }' in app_entry
+        and offer.count('if SigningRefresh.enabled { signing.libraryAppeared() }') == 2
+        and block(signing, 'func libraryAppeared()').count('SigningAccountStore.takeIn()') <= 1,
+        'off by default (env.MADEIRA_SIGNING_REFRESH = 1 turns it on): no Settings section, no refresh, '
+        'offer or sign-in taken in from an installer')
 require('sideinstaller' not in [s.lower() for s in plist['LSApplicationQueriesSchemes']] and 'sideinstaller://' not in signing,
         'the refresh needs no other app: SideInstaller is neither looked for nor opened')
 require('Library/Application Support/SigningAccount.plist' in docs and 'Library/Application Support/SigningAccount.plist' in signing

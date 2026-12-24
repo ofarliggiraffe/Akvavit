@@ -9,7 +9,7 @@ private func _SecTaskCopyValueForEntitlement(
     _ task: SecTaskRef,
     _ entitlement: NSString,
     _ error: NSErrorPointer
-) -> CFTypeRef?
+) -> Unmanaged<CFTypeRef>?
 
 @_silgen_name("SecTaskCreateFromSelf")
 private func _SecTaskCreateFromSelf(
@@ -18,8 +18,10 @@ private func _SecTaskCreateFromSelf(
 
 func checkAppEntitlement(_ ent: String) -> Bool {
     guard let task = _SecTaskCreateFromSelf(nil) else { return false }
+    // The manually declared Create/Copy APIs return caller-owned CF objects.
+    defer { Unmanaged<CFTypeRef>.fromOpaque(UnsafeRawPointer(task)).release() }
 
-    guard let value = _SecTaskCopyValueForEntitlement(task, ent as NSString, nil) else {
+    guard let value = _SecTaskCopyValueForEntitlement(task, ent as NSString, nil)?.takeRetainedValue() else {
         return false
     }
 
@@ -83,7 +85,7 @@ struct SigningStatus {
 /// says by itself which device and set-up produced it. No names, identifiers or
 /// account data: the model code, versions, sizes and switches only.
 enum DeviceDiagnostics {
-    private static func machine() -> String {
+    static func machine() -> String {
         var sysinfo = utsname()
         uname(&sysinfo)
         return withUnsafePointer(to: &sysinfo.machine) {

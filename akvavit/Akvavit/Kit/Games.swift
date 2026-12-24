@@ -126,7 +126,7 @@ public final class Games {
 
     /// Steam apps that are installed but aren't games: Steamworks Common
     /// Redistributables (Visual C++, DirectX), which downloads install for
-    /// the games that use them (AkvavitSteamRedist).
+    /// the games that use them.
     private static let notGames: Set<Int> = [228980]
 
     private func sorted(_ games: some Sequence<Game>) -> [Game] {

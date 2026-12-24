@@ -23,7 +23,7 @@ are, unmodified, inside a single iOS app.
 | Layer | What it does |
 |---|---|
 | **[FEX-Emu](https://github.com/FEX-Emu/FEX)** | Translates the game's x86 and x86-64 code to ARM64 as it runs. |
-| **[Wine](https://www.winehq.org/)** 11.4 | Provides Windows. It is built for ARM64EC, so Wine itself runs natively and only the game's own code is translated. 32-bit games run through WoW64. |
+| **[Wine](https://www.winehq.org/)** 11.22 | Provides Windows. It is built for ARM64EC, so Wine itself runs natively and only the game's own code is translated. 32-bit games run through WoW64. |
 | **[DXMT](https://github.com/3Shain/DXMT)** | Draws Direct3D 9, 10 and 11 with Metal. |
 | **[madeira-d3d12](madeira-d3d12)** | Madeira's own Direct3D 12 implementation on Metal, converting DXIL shaders at run time with Apple's Metal Shader Converter. |
 
@@ -44,6 +44,9 @@ Wine's server runs as a thread instead of a separate program.
   on-screen touch controls.
 - **Keyboard, mouse and trackpad** passed through to games as real input.
 - **Video and audio** for cutscenes and music, through FFmpeg, VideoToolbox and AudioToolbox.
+- **Japanese locale** per game, for Japanese games and visual novels whose text
+  shows as squares or gibberish or that do not start: Shift-JIS (code page 932)
+  and a bundled Japanese font ([details](docs/JAPANESE.md)).
 
 ## Requirements
 
@@ -54,9 +57,9 @@ Wine's server runs as a thread instead of a separate program.
   helper. On iOS 27 the built-in helper can pair the iPhone itself, without a
   computer.
 - An **Apple ID** to sideload the app. A free account works; its signing
-  expires after 7 days, so the app needs refreshing weekly. Madeira
-  [refreshes itself](docs/JIT.md#refreshing-the-signing): installed with
-  SideInstaller it needs nothing more, otherwise sign in under Settings → Signing.
+  expires after 7 days, so the app needs refreshing weekly with the installer
+  that signed it. Madeira's own refresh is off by default
+  ([details](docs/JIT.md#refreshing-the-signing)).
   Your games and saves are kept across reinstalls.
 
 Because JIT needs a debugger, Madeira cannot be offered on the App Store.
@@ -71,6 +74,11 @@ Because JIT needs a debugger, Madeira cannot be offered on the App Store.
    [JIT setup](docs/JIT.md).
 4. In **Settings**, check that **JIT** and **Memory+** both show a green check:
    Madeira then says **Ready to play**.
+5. Add a game. Steam games come from **Sign in to Steam** in the library. For
+   a Windows game you already have, copy its whole folder into
+   **Madeira › wine › drive_c** with the Files app, then tap **+** in the
+   library and choose its `.exe`, `.bat` or `.cmd`; see
+   [Adding games](docs/LIBRARY.md#adding-games).
 
 Some 64-bit games need Microsoft's Visual C++ runtime, which is not included
 (see [Licensing](#licensing)).
@@ -89,7 +97,6 @@ and some inputs that are not in the repository, such as the toolchains.
 git clone --recurse-submodules <this repo>
 cd Madeira
 ./tools/build-ipa.sh   # produces dist/Madeira.ipa
-```
 
 See [`BUILDING.md`](BUILDING.md) for prerequisites, timing, and re-run notes.
 
@@ -165,6 +172,9 @@ proposing anything to it.
 
 - **Will Faust** ([@willfaust](https://github.com/willfaust)): created Madeira
 - **Nick** ([@125hz](https://github.com/125hz)): 32-bit game support, the game library and Madeira Dock
+- **camhawk** ([@camhoc](https://github.com/camhoc)): leads Madeira's development: every release and nightly build, game fixes, testing, Get Help, the stores and mod support
+- **thebcd69 / BCD** ([@thebcd69](https://github.com/thebcd69), also bahacan16 below): engine memory, exception, WoW64, win32u and D3D12 fixes, the memory-host extension experiment, host tests and tested game lists, taken from his [bcd-games](https://github.com/thebcd69/bcd-games) fork and from his pull requests #337 to #346 (credited late; see `THIRD-PARTY-NOTICES.md`)
+- **BOR1NG** ([@aaf2tbz](https://github.com/aaf2tbz)): OpenGL, Vulkan and OpenCL on Metal, plus Wine and FEX fixes (experimental projects)
 - **Jfishin** ([@Jfishin](https://github.com/Jfishin)): the original native Steam sign-in, library and downloads
 - **Jesse** ([@JesseLovelace](https://github.com/JesseLovelace)): Steam Cloud saves, faster game launches, and fixes that let more games run
 - **Dan Perks** ([@danperks](https://github.com/danperks)): in-app JIT without StikDebug, and pairing without a computer
@@ -172,6 +182,8 @@ proposing anything to it.
 - **spitefulowl** ([@spitefulowl](https://github.com/spitefulowl)): Wine and FEX runtime fixes, DXMT texture and memory fixes, audio, the swap tier, and library launch options
 - **meshoklv** ([@meshoklv](https://github.com/meshoklv)): controller fixes for games that ship their own XInput or need focus, touch taps that stay off the mouse, and a crash-guard fix
 - **TheHadesc** ([@TheHadesc](https://github.com/TheHadesc)): Madeira Dock starts for games whose Steam launch entries do not start at zero, and a touch gamepad that survives the in-game keyboard
+- **MetalSharp, Avery Felts** ([metalsharp/MetalSharp-Wine](https://github.com/metalsharp/MetalSharp-Wine), AGPL-3.0; its FEX patches are MIT): the thread-context, stack-walk, network-cost and code-read fixes in Wine and FEX that Madeira ported (ec-ctx-keep-native, unwind-selfloop, net-connection-cost, fex-code-read-safe); each is off unless a game turns it on
+- **Alloy by Flake** ([FlakeIdea/alloy](https://github.com/FlakeIdea/alloy), GPL-3.0): the DXMT 10-bit layer and maximum frame latency options
 
 Madeira is built on [Wine](https://www.winehq.org/), [FEX-Emu](https://github.com/FEX-Emu/FEX),
 [DXMT](https://github.com/3Shain/DXMT) by Feifan He (3Shain) with the Direct3D 9

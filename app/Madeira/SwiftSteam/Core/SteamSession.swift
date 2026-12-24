@@ -177,6 +177,11 @@ class SteamSession {
         try await licenseListBox.value(timeout: timeout)
     }
 
+    /// Packages a free-license request just granted join the license list at once.
+    func addGrantedLicenses(_ packageIDs: [UInt32]) {
+        licenseListBox.add(packageIDs)
+    }
+
     /// Reset the idle disconnect timer — called after each activity
     private func resetIdleTimer() {
         idleDisconnectTask?.cancel()
@@ -446,6 +451,44 @@ class SteamSession {
 
     // MARK: - Message Sending
 
+    /// (steam-job-replies) Jobs Steam said it still works on (JobHeartbeat) since their time limit last began.
+    private var jobBeats: Set<UInt64> = []
+
+    /// `env.MADEIRA_STEAM_JOB_REPLIES = 0`: any message that names a waiting request is taken as
+    /// its answer, and a Steam Cloud answer is read whatever result Steam gave it, as before.
+    static var readsJobStatus: Bool { MadeiraConfig.flag("MADEIRA_STEAM_JOB_REPLIES") }
+
+    /// What Steam says about a request that is not its answer: it is still working on it
+    /// (JobHeartbeat, 123) or will not answer it (DestJobFailed, 113). Both name the request
+    /// as an answer does. True: the message is dealt with.
+    private func handleJobStatus(_ message: SteamMessageCodec.IncomingMessage) -> Bool {
+        let job = message.header.jobidTarget
+        switch message.rawEMsg {
+        case 123:
+            if pendingJobs[job] != nil || pendingPICSJobs[job] != nil { jobBeats.insert(job) }
+            return true
+        case 113:
+            if let continuation = pendingJobs.removeValue(forKey: job) {
+                SteamLog.event("[steam-job] Steam could not run a request")
+                continuation.resume(throwing: SteamError.requestFailed)
+            } else if let acc = pendingPICSJobs.removeValue(forKey: job) {
+                SteamLog.event("[steam-job] Steam could not run an app info request")
+                acc.continuation.resume(throwing: SteamError.requestFailed)
+            }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// A request's time limit. A JobHeartbeat for it starts the limit again, at most three times.
+    private func waitForTimeLimit(job: UInt64, _ timeout: TimeInterval) async {
+        for _ in 0..<4 {
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard jobBeats.remove(job) != nil else { return }
+        }
+    }
+
     /// Get a unique job ID for request/response correlation
     func nextJobID() -> UInt64 {
         jobIDCounter += 1
@@ -485,7 +528,7 @@ class SteamSession {
 
             // Timeout
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let cont = pendingJobs.removeValue(forKey: jobID) {
                     cont.resume(throwing: SteamError.connectionTimeout)
                 }
@@ -526,7 +569,7 @@ class SteamSession {
 
             // Timeout — return partial results if any arrived, otherwise error
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let acc = pendingPICSJobs.removeValue(forKey: jobID) {
                     if acc.messages.isEmpty {
                         acc.continuation.resume(throwing: SteamError.connectionTimeout)
@@ -544,6 +587,16 @@ class SteamSession {
         body: Data,
         timeout: TimeInterval = 10
     ) async throws -> Data {
+        try await callServiceMethodWithResult(method: method, body: body, timeout: timeout).body
+    }
+
+    /// A service method call that also returns the response header's EResult
+    /// (Steam Workshop's subscribe calls answer with an empty body either way).
+    func callServiceMethodWithResult(
+        method: SteamServiceMethod,
+        body: Data,
+        timeout: TimeInterval = 10
+    ) async throws -> (eresult: Int32, body: Data) {
         resetIdleTimer()
         let jobID = nextJobID()
 
@@ -575,7 +628,7 @@ class SteamSession {
 
             // Timeout
             Task {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                await self.waitForTimeLimit(job: jobID, timeout)
                 if let cont = pendingJobs.removeValue(forKey: jobID) {
                     cont.resume(throwing: SteamError.connectionTimeout)
                 }
@@ -583,9 +636,42 @@ class SteamSession {
         }
 
         if response.header.eresult != 1 {
-            SteamLog.trace("\(method.rawValue) header eresult=\(response.header.eresult)")
+            if method.rawValue.hasPrefix("RemoteClient.") || method == .requestPeerContentServer || method == .getPeerContentInfo {
+                SteamLog.event("[steam-lan] \(method.rawValue) eresult=\(response.header.eresult)")
+            } else {
+                SteamLog.trace("\(method.rawValue) header eresult=\(response.header.eresult)")
+            }
         }
-        return response.body
+        return (response.header.eresult, response.body)
+    }
+
+    /// A unified-service notification (a method that returns NoResponse):
+    /// no source job, so the CM neither answers nor rejects it as a call.
+    func sendServiceNotification(method: SteamServiceMethod, body: Data) async throws {
+        resetIdleTimer()
+        var header = CMsgProtoBufHeader()
+        header.steamid = steamID
+        header.clientSessionid = sessionID
+        header.targetJobName = method.rawValue
+        let data = SteamMessageCodec.encode(eMsg: .serviceMethodCallFromClient, header: header, body: body)
+        try await connection.send(data)
+    }
+
+    /// A packet another client of this account sent through Steam: a status
+    /// is kept for SteamLANPeer; a discovery is answered with this device's
+    /// status, once it has one.
+    private func handleRelayed(method: String, body: Data) {
+        guard method.hasPrefix("RemoteClientSteamClient.NotifySteamBroadcastPacket"),
+              let packet = SteamLANPeer.relayedPacket(body) else { return }
+        let relay = SteamLANRelay.shared
+        if let status = SteamLANPeer.parseStatus(packet.payload) {
+            if relay.record(status) {
+                SteamLog.event("[steam-lan] relayed status host=\(status.hostname) client=\(status.clientID) addresses=\(status.addresses.count)")
+            }
+        } else if SteamLANPeer.packetType([UInt8](packet.payload)) == 0, let own = relay.ownStatus, packet.clientID != own.clientID {
+            let reply = SteamLANPeer.steamBroadcast(steamID: steamID, clientID: own.clientID, payload: own.status)
+            Task { try? await self.sendServiceNotification(method: .remoteClientSendSteamBroadcastPacket, body: reply) }
+        }
     }
 
     /// Send a message without waiting for response
@@ -626,6 +712,8 @@ class SteamSession {
             return
         }
 
+        if Self.readsJobStatus, handleJobStatus(message) { return }
+
         // Accumulate multi-part PICSProductInfoResponse messages.
         // Steam sends several responses per request; pendingResponseCount counts down to 0.
         if message.rawEMsg == EMsg.clientPICSProductInfoResponse.rawValue,
@@ -652,6 +740,13 @@ class SteamSession {
         // Log unmatched service method responses for debugging
         if message.rawEMsg == EMsg.serviceMethodResponse.rawValue {
             SteamLog.trace("ServiceMethodResponse not matched: jobTarget=\(message.header.jobidTarget), pending=\(Array(pendingJobs.keys))")
+        }
+
+        // What Steam relays between this account's devices (SteamLANPeer):
+        // the other clients' discovery answers and connection packets.
+        if message.rawEMsg == EMsg.serviceMethod.rawValue, message.header.targetJobName.hasPrefix("RemoteClientSteamClient.") {
+            handleRelayed(method: message.header.targetJobName, body: message.body)
+            return
         }
 
         // Dispatch to registered handlers

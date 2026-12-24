@@ -50,6 +50,7 @@ def block(text, header):
 
 onboarding = (app / 'Onboarding.swift').read_text()
 library = (app / 'Library.swift').read_text()
+settings_pages = (app / 'SettingsPages.swift').read_text()   # One UI (Nov 10): the Settings pages hold the sheets
 content = (app / 'ContentView.swift').read_text()
 project = (root / 'app/Madeira.xcodeproj/project.pbxproj').read_text()
 docs = (root / 'docs/LIBRARY.md').read_text()
@@ -80,8 +81,12 @@ opener = block(model, 'private func open(reason: String, since: Int)')
 require('LibraryModel.shared.current == nil' in opener and 'wine_process_is_running() == 0' in opener and 'guard available' in opener,
         'setup never opens over a running session, or with nothing to set up')
 require('OnboardingRules.steps(signIn: SteamSignIn.isEnabled, dock: MadeiraDock.enabled, localDevVPN: offerLocalDevVPN,\n'
-        '                              wineMono: offerWineMono, since: since)' in model,
-        'the pages follow the sign-in and Dock switches, whether LocalDevVPN and Wine Mono are here, and the revision seen')
+        '                              wineMono: offerWineMono, vcRedist: offerVCRedist, since: since,\n'
+        '                              merged: MadeiraConfig.flag("MADEIRA_GET_GAME_PARTS"))' in model,
+        'the pages follow the sign-in and Dock switches, whether LocalDevVPN, Wine Mono and the VC++ runtime are here, and the revision seen')
+require(block(model, 'private static func vcRedistOffered()').count('VCRedistModel.enabled') == 1
+        and 'offerVCRedist = Self.vcRedistOffered()' in opener,
+        "the Visual C++ page follows its switch and the prefix's registry, decided when setup opens")
 require(opener.index('offerLocalDevVPN = !LocalDevVPN.isInstalled') < opener.index('[onboarding] shown')
         and opener.index('offerWineMono = !WineMonoModel.available') < opener.index('[onboarding] shown'),
         "LocalDevVPN's and Wine Mono's pages are decided once, when setup opens, so installing on the way does not renumber the steps")
@@ -94,7 +99,9 @@ require('.fullScreenCover(isPresented: $onboarding.presented) { OnboardingView()
         'Library: setup is presented over the library')
 require('onboarding.presentIfNeeded()' in block(library, 'struct LibraryView: View'),
         'Library: setup is considered when the library appears')
-require(library.count('!onboarding.presented') >= 2, 'Library: controller commands do not act behind setup')
+# One UI (Nov 10): every controller command goes through PadHighlight.handle, which stops while setup is up.
+require('guard !OnboardingModel.shared.presented else { return }' in block((app / 'PadHighlight.swift').read_text(), '    func handle(_ command: String) {'),
+        'Library: controller commands do not act behind setup')
 require('if onboarding.available {' in settings_section and 'onboarding.rerun()' in settings_section,
         'Settings › Steam: Run setup again, hidden with MADEIRA_ONBOARDING=0')
 require('if onboarding.available {' in jit_settings_section and 'onboarding.rerun()' in jit_settings_section,
@@ -102,7 +109,7 @@ require('if onboarding.available {' in jit_settings_section and 'onboarding.reru
 
 # ------------------------------------------------------------------ static: skippable steps
 view = block(onboarding, 'struct OnboardingView: View')
-for page in ['private var signInPage', 'private var dockClientPage']:
+for page in ['private var signInPage', 'private var dockClientPage', 'private var wineMonoPage', 'private var vcRedistPage', 'private var gamePartsPage']:
     require('secondary("Set up later") { model.next() }' in block(view, page), f'{page.split()[-1]}: Set up later')
 require('secondary("Skip setup") { model.skip() }' in block(view, 'private var welcome'), 'welcome: visible Skip setup')
 jit_page = block(view, 'private var jitPage')
@@ -139,9 +146,9 @@ require('dock.prepareClient()' in block(view, 'private var dockClientPage'), "co
 
 # ------------------------------------------------------------------ static: sign-in and tokens
 require('SteamSignInView()' in view and 'open(.steamSignIn)' in settings_section
-        and 'case .steamSignIn: SteamSignInView()' in library, "sign-in through #45's sheet")
+        and 'case .steamSignIn: SteamSignInView()' in settings_pages, "sign-in through #45's sheet")
 require('signIn.signOut()' in settings_section, "sign-out through #45's model")
-require('open(.dock)' in settings_section and 'case .dock: MadeiraDockView(start: startDock)' in library,
+require('open(.dock)' in settings_section and 'case .dock: MadeiraDockView(start: startDock)' in settings_pages,
         "Settings opens Dock's sheet")
 for forbidden in ['SteamTokenStore', 'credentialsForDock', 'refreshToken', 'SecItem', 'kSec', 'accessToken']:
     require(forbidden not in onboarding, f'Onboarding.swift: no {forbidden} (tokens only via the sign-in store)')
@@ -162,7 +169,7 @@ require('.exe' not in rules, 'rules key nothing on program names')
 
 # ------------------------------------------------------------------ static: Dock from the library
 start = block(content, 'private func startDock(_ game: DockGame, compactPool: Bool')
-require('LibraryView(play: launchLibraryEntry, enableJIT: enableJIT,\n                                startDock: { startDock($0, compactPool: $1) })' in content,
+require('LibraryView(play: { launchLibraryEntry($0) }, enableJIT: enableJIT,\n                                startDock: { startDock($0, compactPool: $1) })' in content,
         "ContentView hands Dock's start to the library")
 held = start.index('LibraryModel.sessionsThisRun > 0, MadeiraConfig.flag("MADEIRA_ONE_SESSION_PER_RUN")')
 require(held < start.index('MadeiraDock.writeHandoff('), 'a held Dock start writes no sign-in transfer')
@@ -217,10 +224,22 @@ import Foundation
                "JIT remains when Steam setup is unavailable")
         // Wine Mono (revision 3): offered when this device has none, before done; after an
         // update from revision 2 only it is shown.
-        expect(R.revision == 3 && R.Step.wineMono.rawValue == "wine-mono" && R.Step.wineMono.introduced == 3
+        expect(R.Step.wineMono.rawValue == "wine-mono" && R.Step.wineMono.introduced == 3
                && R.Step.localDevVPN.introduced == 2 && R.Step.jit.introduced == 1, "revision 3 adds Wine Mono")
         expect(R.steps(signIn: true, dock: true, wineMono: true) == [.welcome, .jit, .signIn, .dockClient, .wineMono, .done],
                "Wine Mono's page comes last, before done")
+        // The Visual C++ runtime (revision 4): offered while the prefix lacks it, after Wine
+        // Mono; after an update from revision 3 only it is shown.
+        expect(R.revision == 4 && R.Step.vcRedist.rawValue == "vc-redist" && R.Step.vcRedist.introduced == 4,
+               "revision 4 adds the Visual C++ runtime")
+        expect(R.steps(signIn: true, dock: true, wineMono: true, vcRedist: true)
+                   == [.welcome, .jit, .signIn, .dockClient, .wineMono, .vcRedist, .done]
+               && R.steps(signIn: false, dock: false, vcRedist: true) == [.welcome, .jit, .vcRedist, .done],
+               "the Visual C++ page comes after Wine Mono, before done")
+        expect(R.steps(signIn: true, dock: true, wineMono: true, vcRedist: true, since: 3) == [.welcome, .vcRedist, .done]
+               && R.steps(signIn: true, dock: true, wineMono: true, vcRedist: false, since: 3) == [.welcome, .done]
+               && R.hasSetup([.welcome, .vcRedist, .done]) && !R.hasSetup([.welcome, .done]),
+               "an update from revision 3 shows setup only when the runtime is missing")
         expect(R.steps(signIn: true, dock: true, localDevVPN: true, wineMono: true, since: 2) == [.welcome, .wineMono, .done]
                && R.steps(signIn: true, dock: true, localDevVPN: true, wineMono: true, since: 1) == [.welcome, .localDevVPN, .wineMono, .done],
                "after an update only the pages added since the revision seen")
@@ -282,8 +301,10 @@ import Foundation
         expect(!R.enabled, "MADEIRA_ONBOARDING=0 in the environment turns setup off")
         unsetenv("MADEIRA_ONBOARDING")
         try! "# notes\nenv.MADEIRA_ONBOARDING = 0\n".write(to: cfg, atomically: true, encoding: .utf8)
+        Thread.sleep(forTimeInterval: 1.1)   // config-stat-throttle: madeira.cfg is re-read at most once a second
         expect(!R.enabled, "env.MADEIRA_ONBOARDING = 0 in madeira.cfg turns setup off")
         try! "env.MADEIRA_ONBOARDING = 1\n".write(to: cfg, atomically: true, encoding: .utf8)
+        Thread.sleep(forTimeInterval: 1.1)   // config-stat-throttle: madeira.cfg is re-read at most once a second
         expect(R.enabled, "env.MADEIRA_ONBOARDING = 1 keeps it on")
         exit(failed == 0 ? 0 : 1)
     }

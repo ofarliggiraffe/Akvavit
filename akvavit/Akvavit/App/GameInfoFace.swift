@@ -238,7 +238,7 @@ private struct InstallButton: View {
             } else {
                 VStack(spacing: 6) {
                     HStack(spacing: 10) {
-                        ProgressBar(fraction: !download.sharedFiles && (download.phase == .downloading || download.phase == .finishing) ? download.fraction : 0,
+                        ProgressBar(fraction: download.phase == .downloading || download.phase == .finishing ? download.fraction : 0,
                                     label: Self.label(download), height: height, fontSize: compact ? 17 : 18)
                         cancelButton(height: height)
                     }
@@ -300,7 +300,7 @@ private struct InstallButton: View {
 
     /// Speed and amount, under the bar: "12.3 MB/s · 1.2 of 22 GB".
     static func detail(_ download: GameDownload) -> String {
-        guard download.phase == .downloading, !download.sharedFiles, download.totalBytes > 0 else { return " " }
+        guard download.phase == .downloading, download.totalBytes > 0 else { return " " }
         var parts: [String] = []
         if download.bytesPerSecond > 0 {
             parts.append(ByteCountFormatter.string(fromByteCount: Int64(download.bytesPerSecond), countStyle: .file) + "/s")
@@ -310,7 +310,6 @@ private struct InstallButton: View {
     }
 
     static func label(_ download: GameDownload) -> String {
-        if download.sharedFiles, download.phase != .waiting { return "Checking Steam's shared files…" }
         return switch download.phase {
         case .waiting: "Waiting for another download"
         case .preparing: "Preparing…"

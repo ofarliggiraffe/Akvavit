@@ -129,6 +129,15 @@ targets:
       - path: ../../app/Madeira/i386-vcruntime
         type: folder
         group: Madeira resources
+      - path: ../../app/Madeira/fonts-core
+        type: folder
+        group: Madeira resources
+      - path: ../../app/Madeira/fonts-ja
+        type: folder
+        group: Madeira resources
+      - path: ../../app/Madeira/fonts-arial
+        type: folder
+        group: Madeira resources
       - path: ../../app/Madeira/legal
         type: folder
         group: Madeira resources
@@ -247,21 +256,19 @@ targets:
         excludes: [Engine]
       - path: Kit/Engine
         buildPhase: none
-      # Our earlier Akvavit additions, shared with Madeira's app.
+      # Ours, called from hooks in Madeira's files (marked "Akvavit:").
       - path: ../App/AkvavitTunnel.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       - path: ../App/AkvavitSteamPoll.swift
-        group: Akvavit (shared with Madeira's app)
-      - path: ../App/AkvavitSteamRedist.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       - path: ../App/AkvavitInstallScripts.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       - path: ../App/AkvavitInstallScriptExtras.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       - path: ../App/AkvavitSessionLogs.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       - path: ../App/AkvavitVCRuntime.swift
-        group: Akvavit (shared with Madeira's app)
+        group: Akvavit (hooks in Madeira's files)
       # Madeira's native glue (C, Objective-C): a component, compiled unchanged.
       - path: ../../app/Madeira/JITAllocator.c
         group: Madeira engine (native)
@@ -277,11 +284,19 @@ targets:
         group: Madeira engine (native)
       - path: ../../app/Madeira/IOSDisplayShim.m
         group: Madeira engine (native)
+      # Both called by the glue above since Madeira 0.3.0.
+      - path: ../../app/Madeira/DonorPool.m
+        group: Madeira engine (native)
+      - path: ../../app/Madeira/MemoryHostTest.m
+        group: Madeira engine (native)
       - path: ../../app/Madeira/PadOutput.m
         group: Madeira engine (native)
       - path: ../../app/Madeira/Winios/Winios.m
         group: Madeira engine (native)
       - path: ../../app/Madeira/Winios/WiniosGL.m
+        group: Madeira engine (native)
+      # Called by Wine's unix side since Madeira 0.3.2.
+      - path: ../../app/Madeira/Winios/MetalBackgroundGate.m
         group: Madeira engine (native)
       - path: ../../app/Madeira/Winios/WiniosCursor.c
         group: Madeira engine (native)

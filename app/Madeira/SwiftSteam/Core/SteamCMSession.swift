@@ -25,4 +25,22 @@ protocol SteamCMSession: AnyObject {
     func sendAndWaitPICS(eMsg: EMsg, body: Data, timeout: TimeInterval) async throws -> [SteamMessageCodec.IncomingMessage]
     /// Calls a unified-service method and returns the response body.
     func callServiceMethod(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> Data
+    /// The same, with the response header's EResult (1 = OK).
+    func callServiceMethodWithResult(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, body: Data)
+    /// Sends a unified-service notification (a method without a response).
+    func sendServiceNotification(method: SteamServiceMethod, body: Data) async throws
+    /// (steam-free-game) Packages a free-license request just granted join the license list at once.
+    func addGrantedLicenses(_ packageIDs: [UInt32])
+}
+
+extension SteamCMSession {
+    /// A session without a license list (host-check fakes) keeps nothing.
+    func addGrantedLicenses(_ packageIDs: [UInt32]) {}
+
+    /// A connection that reports no EResults answers OK.
+    func callServiceMethodWithResult(method: SteamServiceMethod, body: Data, timeout: TimeInterval) async throws -> (eresult: Int32, body: Data) {
+        (1, try await callServiceMethod(method: method, body: body, timeout: timeout))
+    }
+    /// Sessions that never send notifications (scripted ones in tests) need not implement it.
+    func sendServiceNotification(method: SteamServiceMethod, body: Data) async throws {}
 }

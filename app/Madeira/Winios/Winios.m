@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /* Winios.m — iOS user_driver implementation for Wine.
  *
  * The Wine win32u-unix side declares weak externs `winios_pCreateWindow`,
@@ -454,6 +456,26 @@ static _Atomic(uintptr_t) g_size_game_hwnd;
 static _Atomic unsigned g_swap_said[WINIOS_SWAP_HWNDS][WINIOS_SWAP_KINDS];
 enum { WINIOS_SWAP_SHOW = 4, WINIOS_SWAP_LAYER = 5 };
 
+/* The tiny-swapchain-window table driver_ios.c's [tiny-win] poll reads
+ * (env.MADEIRA_TINY_WINDOW_FIX, through winios_swapchain_hwnd_at and the two
+ * below it, at the end of this file). Per slot: a generation, bumped whenever
+ * the slot changes hands (HWND values are reused), and the largest drawable
+ * the window's Metal layer has handed out since (MadeiraWindowMetalLayer, so
+ * desktop sessions only: a game session's fullscreen layer belongs to no
+ * window, nothing is recorded there and the poll leaves its windows alone).
+ * The largest, not the current one: Euro Truck Simulator 2 in a Dock session
+ * (owner, 2026-12-15) draws 1440x900 into its 132x38 window at first and then
+ * sizes its swapchain to that window, so the current drawable would soon say
+ * the program wants a 132x38 picture. */
+static _Atomic unsigned g_swap_gen[WINIOS_SWAP_HWNDS];
+static _Atomic int g_swap_draw_w[WINIOS_SWAP_HWNDS], g_swap_draw_h[WINIOS_SWAP_HWNDS];
+
+static void winios_swap_slot_changed(int i) {
+    atomic_store(&g_swap_draw_w[i], 0);
+    atomic_store(&g_swap_draw_h[i], 0);
+    atomic_fetch_add(&g_swap_gen[i], 1);
+}
+
 /* The window's slot + 1, or 0 when no swapchain presents into it. */
 int winios_swapchain_hwnd(void *hwnd) {
     uintptr_t h = (uintptr_t)hwnd;
@@ -481,6 +503,7 @@ void winios_note_swapchain_hwnd(void *hwnd) {
         uintptr_t empty = 0;
         if (atomic_compare_exchange_strong(&g_swap_hwnds[i], &empty, h)) {
             for (int k = 0; k < WINIOS_SWAP_KINDS; k++) atomic_store(&g_swap_said[i][k], 0);
+            winios_swap_slot_changed(i);
             fprintf(stderr, "[swap-win] hwnd=%p presents through a swapchain: its style, position, show, activation "
                             "and destruction are logged as [swap-win] lines\n", hwnd);
             fflush(stderr);
@@ -494,13 +517,40 @@ static int winios_forget_swapchain_hwnd(void *hwnd) {
     int found = 0;
     for (int i = 0; h && i < WINIOS_SWAP_HWNDS; i++) {
         uintptr_t want = h;
-        if (atomic_compare_exchange_strong(&g_swap_hwnds[i], &want, 0)) found = 1;
+        if (atomic_compare_exchange_strong(&g_swap_hwnds[i], &want, 0)) {
+            winios_swap_slot_changed(i);
+            found = 1;
+        }
     }
     return found;
 }
 
 static void winios_swapchain_hwnds_reset(void) {
-    for (int i = 0; i < WINIOS_SWAP_HWNDS; i++) atomic_store(&g_swap_hwnds[i], 0);
+    for (int i = 0; i < WINIOS_SWAP_HWNDS; i++) {
+        atomic_store(&g_swap_hwnds[i], 0);
+        winios_swap_slot_changed(i);
+    }
+}
+
+/* MadeiraWindowMetalLayer.nextDrawable, on the presenting thread: a swapchain
+ * window's drawable size, kept when it is the largest so far (see above). One
+ * writer per window; a reader may see a new width before its height for one
+ * poll, which the poll's 3 s of persistence absorbs. */
+static void winios_swap_note_drawable(uintptr_t hwnd, int w, int h) {
+    /* tiny-window-table: only while the game's own config has
+     * env.MADEIRA_TINY_WINDOW_FIX = 1 (driver_ios.c's ios_tiny_fix_enabled reads
+     * the same variable); otherwise the table stays empty, as before. Read each
+     * time: a later session of the same app run sets its own. */
+    const char *env = getenv("MADEIRA_TINY_WINDOW_FIX");
+    if (!env || env[0] != '1' || env[1]) return;
+    int slot1 = winios_swapchain_hwnd((void *)hwnd);
+    if (!slot1) return;
+    int i = slot1 - 1;
+    if ((long long)w * h > (long long)atomic_load_explicit(&g_swap_draw_w[i], memory_order_relaxed) *
+                           atomic_load_explicit(&g_swap_draw_h[i], memory_order_relaxed)) {
+        atomic_store_explicit(&g_swap_draw_w[i], w, memory_order_relaxed);
+        atomic_store_explicit(&g_swap_draw_h[i], h, memory_order_relaxed);
+    }
 }
 
 static void winios_remove_layer(HWND hwnd);   /* compositor, below */
@@ -888,7 +938,7 @@ static double g_text_ready_at;
 static unsigned int g_text_paced_generation;
 
 int winios_try_post_text(unsigned int scalar, int vk, int shift, int interval_ms) {
-    if (interval_ms < 5) interval_ms = 5;
+    if (interval_ms < 1) interval_ms = 1;
     if (interval_ms > 100) interval_ms = 100;
     int accepted = 0;
     pthread_mutex_lock(&g_input_q.lock);
@@ -917,15 +967,54 @@ static int winios_drain_text(const winios_input_event_t *e) {
     return 1;
 }
 
+/* input-queue-keep-ups (R-W2): when the 256-entry ring is full the NEWEST event used
+ * to be dropped (the old comment said "oldest"), so a button-up or key-up arriving while
+ * Wine's message loop was stalled (shader compile, loading) was lost = stuck button.
+ * Now a full ring makes room for an up by discarding the OLDEST pure mouse move; moves
+ * and downs still drop when full. Off: MADEIRA_QUEUE_KEEP_UPS=0. */
+static int winios_ev_is_pure_move(const winios_input_event_t *e) {
+    /* no button down/up (0x2..0x100), wheel (0x800) or hwheel (0x1000) bits */
+    return e->type == WINIOS_EV_MOUSE && (e->flags & 0x19FEu) == 0;
+}
+static int winios_ev_is_up(unsigned int type, unsigned int flags) {
+    if (type == WINIOS_EV_KEY) return (flags & KEYEVENTF_KEYUP) != 0;
+    if (type == WINIOS_EV_MOUSE) return (flags & (0x4u | 0x10u | 0x40u | 0x100u)) != 0; /* L/R/M/X up */
+    return 0;
+}
 static void winios_q_push_ev(unsigned int type, int x, int y, unsigned int flags, unsigned int data) {
+    static int keep = -1;
+    static unsigned dropped_logged;
+    if (keep < 0) { const char *k = getenv("MADEIRA_QUEUE_KEEP_UPS"); keep = !(k && k[0] == '0'); }
     pthread_mutex_lock(&g_input_q.lock);
     unsigned int next = (g_input_q.head + 1) % WINIOS_RING_SIZE;
+    if (next == g_input_q.tail && keep && winios_ev_is_up(type, flags)) {
+        /* full: discard the oldest pure move to make room for this up */
+        unsigned int i = g_input_q.tail;
+        while (i != g_input_q.head && !winios_ev_is_pure_move(&g_input_q.buf[i])) i = (i + 1) % WINIOS_RING_SIZE;
+        if (i == g_input_q.head) {
+            /* no move to drop: lose the oldest event of any kind rather than the up */
+            g_input_q.tail = (g_input_q.tail + 1) % WINIOS_RING_SIZE;
+        } else {
+            for (unsigned int j = i; ; j = (j + 1) % WINIOS_RING_SIZE) {
+                unsigned int n = (j + 1) % WINIOS_RING_SIZE;
+                if (n == g_input_q.head) break;
+                g_input_q.buf[j] = g_input_q.buf[n];
+            }
+            g_input_q.head = (g_input_q.head + WINIOS_RING_SIZE - 1) % WINIOS_RING_SIZE;
+        }
+        if (dropped_logged < 5) {
+            dropped_logged++;
+            fprintf(stderr, "[input-queue] ring full, kept up (type=%u flags=0x%x) by dropping an older event\n", type, flags);
+        }
+        next = (g_input_q.head + 1) % WINIOS_RING_SIZE;
+    }
     if (next != g_input_q.tail) {
         g_input_q.buf[g_input_q.head] = (winios_input_event_t){type, x, y, flags, data};
         g_input_q.head = next;
+    } else if (dropped_logged < 5) {
+        dropped_logged++;
+        fprintf(stderr, "[input-queue] ring full, dropped new event (type=%u flags=0x%x)\n", type, flags);
     }
-    /* If buffer is full we drop the oldest event by simply not advancing —
-     * better than blocking the UI thread on a Wine event drain. */
     pthread_mutex_unlock(&g_input_q.lock);
 }
 
@@ -1041,9 +1130,12 @@ BOOL winios_pProcessEvents(DWORD mask) {
         fprintf(stderr, "[winios] pProcessEvents called n=%u\n", cnt); fflush(stderr);
     }
     /* Desktop debugging: dump the full window tree every ~5s. Runs on
-     * this wine thread (valid TEB — the dump walks win32u internals). */
+     * this wine thread (valid TEB — the dump walks win32u internals).
+     * Off unless MADEIRA_DESKTOP_TREE_DUMP=1: it walked every window of every desktop session
+     * twelve times a minute and wrote the lot to the log, for a diagnostic nobody asked for. */
     static int desk = -1;
-    if (desk < 0) desk = ({ const char *d = getenv("MADEIRA_DESKTOP"); d && *d == '1'; });
+    if (desk < 0) desk = ({ const char *d = getenv("MADEIRA_DESKTOP"), *t = getenv("MADEIRA_DESKTOP_TREE_DUMP");
+                            d && *d == '1' && t && *t == '1'; });
     if (desk) {
         static double next_tree_dump;
         double now = CACurrentMediaTime();
@@ -1112,6 +1204,9 @@ extern void winios_screen_size(int *w, int *h);
 extern NSString * const MadeiraDisplayModeChangedNotification;
 
 static UIView *g_compositor_view;
+/* A TV / AirPlay screen's view (MadeiraApp.swift ExternalDisplay): while set, the
+ * compositor lives there, fitted to the TV, and the phone keeps only the controls. */
+static UIView *g_external_host;
 static BOOL g_comp_game;   /* g_compositor_view is the game-mode overlay (below) */
 static void winios_drop_compositor(const char *why);
 static CALayer *g_desk_bg;               /* teal desktop-area backdrop */
@@ -1138,7 +1233,9 @@ static CGRect winios_layer_rect(int x, int y, int w, int h) {
 static void winios_layout_compositor(void) {
     if (!g_compositor_view) return;
     UIWindow *win = g_compositor_view.superview ? (UIWindow *)g_compositor_view.superview : nil;
-    CGRect frame = g_comp_frame_set ? g_comp_frame : (win ? win.bounds : g_compositor_view.frame);
+    BOOL on_tv = g_external_host && g_compositor_view.superview == g_external_host;
+    CGRect frame = on_tv ? g_external_host.bounds
+                 : (g_comp_frame_set ? g_comp_frame : (win ? win.bounds : g_compositor_view.frame));
     g_compositor_view.frame = frame;
     /* madeira-compositor-stay-on-top: a view controller presented after the first present adds its
      * transition view above us; the desktop would be drawn and invisible. */
@@ -1160,7 +1257,7 @@ static void winios_layout_compositor(void) {
     g_px_to_pt_y = 0;
     g_desk_origin = CGPointMake((frame.size.width - fit.width) / 2,
                                 (frame.size.height - fit.height) / 2);
-    if (g_desk_rect_set && g_desk_rect.size.width >= 1 && g_desk_rect.size.height >= 1) {
+    if (!on_tv && g_desk_rect_set && g_desk_rect.size.width >= 1 && g_desk_rect.size.height >= 1) {
         /* The front end's display mode: Fit and Aspect keep the guest shape
          * (uniform), Fill overflows the frame (clipped by the view), Stretch
          * is the one anisotropic case. */
@@ -1211,6 +1308,21 @@ void winios_set_compositor_frame(double x, double y, double w, double h) {
         g_comp_frame_set = YES;
         winios_layout_compositor();
     });
+}
+
+/* MadeiraApp.swift ExternalDisplay, main thread: `view` is the TV's view
+ * (external = 1) or the phone window to go back to (external = 0). */
+void winios_compositor_set_host(void *view, int external) {
+    UIView *v = (__bridge UIView *)view;
+    g_external_host = external ? v : nil;
+    if (!g_compositor_view || !v) return;
+    if (g_compositor_view.superview != v) {
+        [g_compositor_view removeFromSuperview];
+        [v addSubview:g_compositor_view];
+        fprintf(stderr, "[winios] compositor moved to the %s\n", external ? "TV" : "phone");
+        fflush(stderr);
+    }
+    winios_layout_compositor();
 }
 
 /* Library front end (Library.swift): a desktop session's compositor view sits
@@ -1306,6 +1418,118 @@ static BOOL winios_covers_desktop(CGRect px) {
 static void winios_forget_cursor_layer(void);   /* cursor section, below */
 static void winios_game_cursor_refresh(void);   /* cursor section, below */
 
+/* cover-window: a game whose only window is an ordinary (GDI) one that covers
+ * the whole guest desktop. The rule above never draws a desktop-covering
+ * window, because it is normally a Direct3D game's own window lying under its
+ * Metal picture. A program that draws with GDI and has no Metal picture at
+ * all (Emuera: a 1226x858 window on a 1152x800 desktop) was therefore never
+ * seen, and the library's starting screen stayed up over it for good.
+ *
+ * Such a window is now HELD instead of dropped: its layer and latest bits are
+ * kept, hidden. It is revealed only when all of these hold:
+ *   - no window of this session presents through Metal (g_game_metal empty),
+ *   - the grace period since it was first held has passed (8 s, or
+ *     MADEIRA_COVER_WINDOW_MS), which a Direct3D game uses to create its
+ *     swapchain, and
+ *   - it has painted something that is not one flat colour (a Direct3D game's
+ *     window under its picture gets at most a background erase).
+ * The moment any window presents through Metal, every held or revealed
+ * covering window is dropped again, exactly as before this change.
+ * MADEIRA_COVER_WINDOW=0 turns all of it off (the old rule). Logs [cover-window].
+ * main thread only. */
+static NSMutableSet<NSNumber *> *g_cover_armed;    /* grace timer started */
+static NSMutableSet<NSNumber *> *g_cover_due;      /* grace period over */
+static NSMutableSet<NSNumber *> *g_cover_content;  /* painted more than one flat colour */
+static NSMutableSet<NSNumber *> *g_cover_shown;    /* revealed */
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_cover_visible;  /* last visible flag of a held window */
+static unsigned g_cover_generation;                /* bumped when the sets are cleared: old timers do nothing */
+static BOOL g_cover_picture;                       /* this session: OpenGL presents to the game layer (WiniosGL.m) */
+
+/* Does the session have a picture of its own? Direct3D and Vulkan windows are
+ * noted per window (g_game_metal); the OpenGL presenter (native GL, GLES, Zink,
+ * d3d9 = wined3d) only says that it exists (winios_note_game_picture). */
+static BOOL winios_cover_picture_exists(void) { return g_game_metal.count || g_cover_picture; }
+
+static BOOL winios_cover_window_enabled(void) {
+    const char *e = getenv("MADEIRA_COVER_WINDOW");   /* read every time: a game's own line */
+    return !(e && e[0] == '0' && !e[1]);
+}
+
+static double winios_cover_window_grace(void) {
+    const char *e = getenv("MADEIRA_COVER_WINDOW_MS");
+    long ms = e ? strtol(e, NULL, 10) : 0;
+    if (ms < 500 || ms > 120000) ms = 8000;
+    return ms / 1000.0;
+}
+
+static void winios_cover_forget_all(void) {
+    [g_cover_armed removeAllObjects];
+    [g_cover_due removeAllObjects];
+    [g_cover_content removeAllObjects];
+    [g_cover_shown removeAllObjects];
+    [g_cover_visible removeAllObjects];
+    g_cover_generation++;
+}
+
+static void winios_cover_reveal_if_ready(NSNumber *key, const char *why);
+
+/* Is this window a covering window that is kept hidden for now? Starts its
+ * grace timer the first time. NO for every window the old rule decides. */
+static BOOL winios_cover_held(NSNumber *key) {
+    if (!g_comp_game || !winios_cover_window_enabled()) return NO;
+    if (winios_cover_picture_exists()) return NO;
+    NSValue *rv = g_px_rects[key];
+    if (!rv || !winios_covers_desktop(rv.CGRectValue)) return NO;
+    if ([g_cover_shown containsObject:key]) return NO;
+    if (!g_cover_armed) {
+        g_cover_armed = [NSMutableSet new];
+        g_cover_due = [NSMutableSet new];
+        g_cover_content = [NSMutableSet new];
+        g_cover_shown = [NSMutableSet new];
+        if (!g_cover_visible) g_cover_visible = [NSMutableDictionary new];
+    }
+    if (![g_cover_armed containsObject:key]) {
+        unsigned gen = g_cover_generation;
+        double grace = winios_cover_window_grace();
+        [g_cover_armed addObject:key];
+        fprintf(stderr, "[cover-window] hwnd=0x%llx covers the guest desktop and no window presents through Metal: "
+                "held hidden, drawn after %.1f s if it paints and still nothing presents through Metal "
+                "(MADEIRA_COVER_WINDOW=0 disables)\n", key.unsignedLongLongValue, grace);
+        fflush(stderr);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(grace * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (gen != g_cover_generation || ![g_cover_armed containsObject:key]) return;
+            [g_cover_due addObject:key];
+            winios_cover_reveal_if_ready(key, "grace period over");
+        });
+    }
+    return YES;
+}
+
+/* A sparse look at a window's client area: does it hold more than one flat
+ * colour? The surface is larger than the window (128 px aligned) and the
+ * caption and borders are never flat, so only the client area inside the
+ * window is looked at. */
+static BOOL winios_cover_has_content(NSData *data, int sw, int sh, int stride, CGRect win, CGRect client) {
+    if (sw <= 0 || sh <= 0 || stride < sw * 4 || data.length < (NSUInteger)stride * (NSUInteger)sh) return NO;
+    int x0 = 0, y0 = 0, x1 = MIN(sw, (int)win.size.width), y1 = MIN(sh, (int)win.size.height);
+    if (!CGRectIsEmpty(client)) {
+        x0 = MAX(0, (int)(client.origin.x - win.origin.x));
+        y0 = MAX(0, (int)(client.origin.y - win.origin.y));
+        x1 = MIN(x1, x0 + (int)client.size.width);
+        y1 = MIN(y1, y0 + (int)client.size.height);
+    }
+    if (x1 - x0 < 2 || y1 - y0 < 2) return NO;
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    int ystep = MAX(1, (y1 - y0) / 48), xstep = MAX(1, (x1 - x0) / 48);
+    uint32_t first = ((const uint32_t *)(b + (size_t)y0 * (size_t)stride))[x0] & 0x00ffffffu;
+    for (int y = y0; y < y1; y += ystep) {
+        const uint32_t *row = (const uint32_t *)(b + (size_t)y * (size_t)stride);
+        for (int x = x0; x < x1; x += xstep)
+            if ((row[x] & 0x00ffffffu) != first) return YES;
+    }
+    return NO;
+}
+
 /* main thread only. Removes the compositor view and every window layer. */
 static void winios_drop_compositor(const char *why) {
     g_game_input_key = nil;
@@ -1317,6 +1541,7 @@ static void winios_drop_compositor(const char *why) {
     [g_surf_sizes removeAllObjects];
     [g_metal_layers removeAllObjects];
     [g_client_rects removeAllObjects];
+    winios_cover_forget_all();
     g_fit_key = nil;
     [g_compositor_view removeFromSuperview];
     g_compositor_view = nil;
@@ -1333,6 +1558,13 @@ static BOOL winios_game_window_shown(NSNumber *key) {
     NSValue *rv = g_px_rects[key];
     BOOL metal = [g_game_metal containsObject:key];
     if (!metal && rv && !winios_covers_desktop(rv.CGRectValue)) return YES;
+    /* cover-window: a revealed covering window stays drawn while nothing presents through Metal */
+    if (!metal && rv && !winios_cover_picture_exists() && [g_cover_shown containsObject:key] && winios_cover_window_enabled())
+        return YES;
+    [g_cover_armed removeObject:key];
+    [g_cover_due removeObject:key];
+    [g_cover_content removeObject:key];
+    [g_cover_shown removeObject:key];
     CALayer *l = g_layers[key];
     if (l) {
         [l removeFromSuperlayer];
@@ -1361,6 +1593,32 @@ void winios_note_game_metal_hwnd(void *hwnd) {
         fprintf(stderr, "[winios] game window hwnd=%p presents through Metal; its GDI surface is not drawn\n", hwnd);
         fflush(stderr);
         if (g_comp_game) (void)winios_game_window_shown(key);
+        /* cover-window: a Metal picture exists now, so every covering window goes back to the old rule */
+        if (g_comp_game && g_cover_armed.count) {
+            for (NSNumber *k in g_cover_armed.allObjects) {
+                fprintf(stderr, "[cover-window] hwnd=0x%llx: a window presents through Metal now, covering window dropped\n",
+                        k.unsignedLongLongValue);
+                (void)winios_game_window_shown(k);
+            }
+            fflush(stderr);
+        }
+    });
+}
+
+/* cover-window: called by the OpenGL presenter (WiniosGL.m, any thread) when it
+ * takes the game layer. From then on the session has a picture and no covering
+ * window is held or drawn. */
+void winios_note_game_picture(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_cover_picture) return;
+        g_cover_picture = YES;
+        if (!g_comp_game) return;
+        for (NSNumber *k in g_cover_armed.allObjects) {
+            fprintf(stderr, "[cover-window] hwnd=0x%llx: OpenGL presents now, covering window dropped\n",
+                    k.unsignedLongLongValue);
+            (void)winios_game_window_shown(k);
+        }
+        fflush(stderr);
     });
 }
 
@@ -1373,6 +1631,8 @@ void winios_session_reset(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         g_game_input_key = nil;
         [g_game_metal removeAllObjects];
+        winios_cover_forget_all();
+        g_cover_picture = NO;
         if (g_comp_game) winios_drop_compositor("new session");
         winios_metal_hud_pick();   /* the window-level layer's HUD follows the session kind */
     });
@@ -1406,7 +1666,7 @@ static void winios_ensure_compositor(void) {
         g_compositor_view.backgroundColor = UIColor.clearColor;
         g_compositor_view.opaque = NO;
         g_comp_game = YES;
-        [win addSubview:g_compositor_view];
+        [(g_external_host ?: win) addSubview:g_compositor_view];
         winios_layout_compositor();
         fprintf(stderr, "[winios] game-mode window overlay attached (MADEIRA_GAME_WINDOWS=0 disables)\n");
         fflush(stderr);
@@ -1439,9 +1699,9 @@ static void winios_ensure_compositor(void) {
     g_desk_bg = [CALayer layer];
     g_desk_bg.backgroundColor = [UIColor colorWithRed:0.0 green:0.502 blue:0.502 alpha:1.0].CGColor;
     [g_compositor_view.layer addSublayer:g_desk_bg];
-    [win addSubview:g_compositor_view];
+    [(g_external_host ?: win) addSubview:g_compositor_view];
     winios_layout_compositor();
-    fprintf(stderr, "[winios] compositor attached inside presentation frame\n");
+    fprintf(stderr, "[winios] compositor attached inside presentation frame%s\n", g_external_host ? " (on the TV)" : "");
     fflush(stderr);
     /* A guest display-mode change moves the desktop's size without moving
      * the presentation frame, so winios_set_compositor_frame (which skips a
@@ -1495,6 +1755,9 @@ static void winios_remove_layer(HWND hwnd) {
         if ([g_game_input_key isEqual:key]) g_game_input_key = nil;
         [g_game_metal removeObject:key];
         [g_client_rects removeObjectForKey:key];
+        /* cover-window: Wine reuses handle values, a new window must start clean */
+        [g_cover_armed removeObject:key]; [g_cover_due removeObject:key]; [g_cover_content removeObject:key];
+        [g_cover_shown removeObject:key]; [g_cover_visible removeObjectForKey:key];
         if (!g_layers) return;
         CALayer *l = g_layers[key];
         if (l) {
@@ -1617,9 +1880,30 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
     return (unsigned long long)ns;
 }
 
+/* Frames a HIDDEN desktop window's layer took a drawable for. DXMT's present
+ * counter (madeira_frame_count) counts the presents of every window in the
+ * session, and the launcher's hidden Chromium layer keeps presenting at
+ * MADEIRA_HIDDEN_LAYER_FPS (10) for the whole game: the FPS readouts showed the
+ * cap plus 10 (30 read 40, 60 read 70; owner, 2026-10-26). The readouts use
+ * madeira_shown_frame_count, which leaves those frames out;
+ * MADEIRA_FPS_COUNT_HIDDEN=1 counts them again. The launch checks keep
+ * madeira_frame_count (any window's first frame). */
+static _Atomic unsigned long long g_hidden_layer_frames;
+extern uint64_t madeira_frame_count(void);
+uint64_t madeira_shown_frame_count(void) {
+    static _Atomic unsigned long long last;   /* never goes back: a hidden drawable is counted before its present */
+    const char *e = getenv("MADEIRA_FPS_COUNT_HIDDEN");   /* 1: the FPS readouts count hidden windows' presents too (as before 2026-10-26) */
+    unsigned long long n = madeira_frame_count();
+    unsigned long long h = (e && e[0] == '1') ? 0 : atomic_load_explicit(&g_hidden_layer_frames, memory_order_relaxed);
+    unsigned long long r = n > h ? n - h : 0, l = atomic_load_explicit(&last, memory_order_relaxed);
+    while (r > l && !atomic_compare_exchange_weak_explicit(&last, &l, r, memory_order_relaxed, memory_order_relaxed)) ;
+    return r > l ? r : l;
+}
+
 @interface MadeiraWindowMetalLayer : CAMetalLayer
 @property (nonatomic) uintptr_t madeiraHwnd;
 - (void)madeiraSetWindowHidden:(BOOL)hidden;
+- (BOOL)madeiraWindowHidden;
 @end
 
 @implementation MadeiraWindowMetalLayer {
@@ -1630,7 +1914,12 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
 - (void)madeiraSetWindowHidden:(BOOL)hidden {
     __atomic_store_n(&_windowHidden, hidden ? 1 : 0, __ATOMIC_RELAXED);
 }
+- (BOOL)madeiraWindowHidden {
+    return __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED) != 0;
+}
 - (nullable id<CAMetalDrawable>)nextDrawable {
+    CGSize tinyWinSize = self.drawableSize;   /* [tiny-win] (MADEIRA_TINY_WINDOW_FIX) */
+    winios_swap_note_drawable(self.madeiraHwnd, (int)tinyWinSize.width, (int)tinyWinSize.height);
     if (!__atomic_exchange_n(&_firstDrawableSaid, 1, __ATOMIC_RELAXED)) {
         @autoreleasepool {   /* once per layer: what Apple's Metal HUD is drawn into (MADEIRA_METAL_HUD_MAIN, below) */
             CGSize d = self.drawableSize, b = self.bounds.size;
@@ -1656,9 +1945,62 @@ static unsigned long long winios_hidden_present_interval_ns(void) {
         }
         __atomic_store_n(&_lastDrawableNs, now, __ATOMIC_RELAXED);
     }
-    return [super nextDrawable];
+    id<CAMetalDrawable> drawable = [super nextDrawable];
+    if (drawable && __atomic_load_n(&_windowHidden, __ATOMIC_RELAXED))
+        atomic_fetch_add_explicit(&g_hidden_layer_frames, 1, memory_order_relaxed);   /* madeira_shown_frame_count */
+    return drawable;
 }
 @end
+
+/* FRAME TIMES for the performance overlay's graph and 1% figures (owner,
+ * 2026-10-28). DXMT's present path (winemetal) and the OpenGL present
+ * (WiniosGL.m) mark each present with its layer; a hidden desktop window's
+ * layer is left out, as in madeira_shown_frame_count. The ring keeps the last
+ * 2048 marks, and madeira_frame_times_us gives the overlay the intervals of
+ * the layer that presented last (another window's presents between them would
+ * halve them). MADEIRA_FRAME_TIMES=0: no marks, the graph and 1% cells stay empty. */
+#define MADEIRA_FRAME_RING 2048
+static struct { _Atomic(uintptr_t) key; _Atomic unsigned long long ns; } g_frame_ring[MADEIRA_FRAME_RING];
+static _Atomic unsigned long long g_frame_claim, g_frame_head;
+void madeira_frame_mark(const void *layer) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("MADEIRA_FRAME_TIMES"); on = !(e && e[0] == '0'); }   /* 0: no frame-time marks; the overlay's graph and 1% cells stay empty */
+    if (!on || !layer) return;
+    id l = (__bridge id)layer;
+    if ([l isKindOfClass:[MadeiraWindowMetalLayer class]] && [(MadeiraWindowMetalLayer *)l madeiraWindowHidden]) return;
+    unsigned long long i = atomic_fetch_add_explicit(&g_frame_claim, 1, memory_order_relaxed);
+    unsigned slot = (unsigned)(i % MADEIRA_FRAME_RING);
+    atomic_store_explicit(&g_frame_ring[slot].key, (uintptr_t)layer, memory_order_relaxed);
+    atomic_store_explicit(&g_frame_ring[slot].ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_relaxed);
+    atomic_store_explicit(&g_frame_head, i + 1, memory_order_release);
+}
+/* Up to `max` frame intervals in microseconds, oldest first, of the frames in
+ * the last `window_ms`; *since_last_us is the time since the newest present
+ * (a frame still being made). */
+int madeira_frame_times_us(uint32_t *out, int max, uint32_t window_ms, uint32_t *since_last_us) {
+    unsigned long long head = atomic_load_explicit(&g_frame_head, memory_order_acquire);
+    unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), window = (unsigned long long)window_ms * 1000000ULL;
+    unsigned long long depth = head < MADEIRA_FRAME_RING - 1 ? head : MADEIRA_FRAME_RING - 1, prev = 0;
+    uintptr_t key = 0;
+    int n = 0;
+    if (since_last_us) *since_last_us = 0;
+    for (unsigned long long back = 1; back <= depth && n < max; back++) {
+        unsigned slot = (unsigned)((head - back) % MADEIRA_FRAME_RING);
+        uintptr_t k = atomic_load_explicit(&g_frame_ring[slot].key, memory_order_relaxed);
+        unsigned long long t = atomic_load_explicit(&g_frame_ring[slot].ns, memory_order_relaxed);
+        if (!key) {
+            key = k; prev = t;
+            if (since_last_us) *since_last_us = now > t ? (uint32_t)MIN((now - t) / 1000, UINT32_MAX) : 0;
+            continue;
+        }
+        if (k != key) continue;
+        if (!t || t > prev || now - t > window) break;   /* overwritten, or older than the window */
+        out[n++] = (uint32_t)MIN((prev - t) / 1000, UINT32_MAX);
+        prev = t;
+    }
+    for (int a = 0, b = n - 1; a < b; a++, b--) { uint32_t s = out[a]; out[a] = out[b]; out[b] = s; }
+    return n;
+}
 
 /* madeira-bcd: ONE METAL HUD LAYER (opt-in). Apple's Metal Performance HUD
  * (Settings › Developer › Graphics HUD) is drawn per CAMetalLayer that
@@ -1909,6 +2251,21 @@ void winios_window_frame(HWND hwnd, int x, int y, int w, int h, int visible,
         if ([g_game_input_key isEqual:key]) g_game_input_hidden = !visible;
         if (g_comp_game) {   /* game-mode windows, see winios_game_window_shown */
             g_px_rects[key] = [NSValue valueWithCGRect:CGRectMake(x, y, w, h)];
+            if (!g_cover_visible) g_cover_visible = [NSMutableDictionary new];
+            g_cover_visible[key] = @(visible != 0);
+            if (winios_cover_held(key)) {
+                /* cover-window: keep its place up to date, hidden, until it is revealed or dropped */
+                CALayer *held = winios_layer_for(hwnd, true);
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                held.frame = winios_layer_rect(x, y, w, h);
+                held.hidden = YES;
+                winios_apply_contents_rect(key, held);
+                [CATransaction commit];
+                winios_sync_metal_hidden(key, held);
+                winios_cover_reveal_if_ready(key, "window moved");
+                return;
+            }
             if (!winios_game_window_shown(key)) return;
         }
         CALayer *l = winios_layer_for(hwnd, true);
@@ -2356,6 +2713,13 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
         if (g_comp_game) {
             NSNumber *k = @((uintptr_t)hwnd);
             if (!g_px_rects[k] && ![g_game_metal containsObject:k]) pending = YES;
+            else if (winios_cover_held(k)) {
+                /* cover-window: keep the bits in the hidden layer */
+                pending = YES;
+                if (![g_cover_content containsObject:k] && winios_cover_has_content(data, sw, sh, stride, g_px_rects[k].CGRectValue,
+                                                                                       g_client_rects[k].CGRectValue))
+                    [g_cover_content addObject:k];
+            }
             else if (!winios_game_window_shown(k)) return;
         }
         CALayer *l = winios_layer_for(hwnd, true);
@@ -2383,11 +2747,43 @@ int winios_surface_present(HWND hwnd, int dx, int dy, int dw, int dh,
             }
             winios_apply_contents_rect(key, l);
             CGImageRelease(img);
+            if (pending && [g_cover_armed containsObject:key]) winios_cover_reveal_if_ready(key, "it painted");
         }
         CGDataProviderRelease(dp);
         CGColorSpaceRelease(cs);
     });
     return 1;
+}
+
+/* cover-window, main thread only: draw a held covering window once its grace
+ * period is over, it has painted, it is visible and still nothing presents
+ * through Metal. See winios_cover_held. */
+static void winios_cover_reveal_if_ready(NSNumber *key, const char *why) {
+    if (!g_comp_game || winios_cover_picture_exists() || !winios_cover_window_enabled()) return;
+    if (![g_cover_due containsObject:key] || ![g_cover_content containsObject:key]) return;
+    if ([g_cover_shown containsObject:key]) return;
+    NSValue *rv = g_px_rects[key];
+    CALayer *l = g_layers[key];
+    if (!rv || !l || !l.contents) return;
+    if (!winios_covers_desktop(rv.CGRectValue)) return;          /* the ordinary rule draws it */
+    if (!g_cover_visible[key].boolValue) return;   /* hidden by the program, or visibility not known yet */
+    CGRect r = rv.CGRectValue;
+    [g_cover_shown addObject:key];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    l.frame = winios_layer_rect((int)r.origin.x, (int)r.origin.y, (int)r.size.width, (int)r.size.height);
+    l.hidden = NO;
+    winios_apply_contents_rect(key, l);
+    winios_place_metal_layer(key);
+    [CATransaction commit];
+    winios_sync_metal_hidden(key, l);
+    /* the library's starting screen counts it, as for any drawn game-mode window */
+    atomic_fetch_add_explicit(&g_surface_present_count, 1, memory_order_relaxed);
+    fprintf(stderr, "[cover-window] hwnd=0x%llx (%dx%d at %d,%d) drawn: %s, it painted and no window presents "
+            "through Metal (MADEIRA_COVER_WINDOW=0 disables)\n", key.unsignedLongLongValue,
+            (int)r.size.width, (int)r.size.height, (int)r.origin.x, (int)r.origin.y, why);
+    fflush(stderr);
+    winios_game_cursor_refresh();
 }
 
 /* ============================================================ *
@@ -2661,4 +3057,47 @@ void winios_pSetCursor(HWND hwnd, HCURSOR cursor) {
 
 void winios_pDestroyCursorIcon(HCURSOR cursor) {
     /* nothing to release; we never allocated anything for the cursor */
+}
+
+/* Hooks the engine's win32u / wineserver look up as weak symbols for features
+ * this app does not implement: a direct-cursor clip rectangle and warp report
+ * and the desktop compositor's window lineage (the tiny-swapchain-window table
+ * below is real since tiny-window-table; see g_swap_gen). (The raw-input mouse reader is WiniosCursor.c's
+ * winios_direct_cursor_reader.) Mach-O still needs a definition at link time, so
+ * each of the others answers "nothing": no lineage, and the
+ * cursor calls do nothing beyond the plain position report the engine already
+ * makes. MADEIRA_WINDOW_LINEAGE=0 skips the lineage walk entirely. */
+void winios_direct_cursor_clip(int left, int top, int right, int bottom) {
+    (void)left; (void)top; (void)right; (void)bottom;
+}
+
+void winios_direct_cursor_warp(int x, int y) {
+    winios_direct_cursor_pos(x, y);
+}
+
+/* driver_ios.c's [tiny-win] poll (env.MADEIRA_TINY_WINDOW_FIX): the window in
+ * a swapchain slot, the largest drawable its layer has handed out (0 when none
+ * yet, or in a game session) and the slot's generation. tiny-window-table:
+ * port of rzrtt/Madeira-offline-sync 83ab9907 (Dec 15 2026). */
+void *winios_swapchain_hwnd_at(int index) {
+    if (index < 0 || index >= WINIOS_SWAP_HWNDS) return NULL;
+    return (void *)atomic_load_explicit(&g_swap_hwnds[index], memory_order_relaxed);
+}
+
+int winios_swapchain_drawable(void *hwnd, int *width, int *height) {
+    int slot1 = winios_swapchain_hwnd(hwnd);
+    int w = slot1 ? atomic_load_explicit(&g_swap_draw_w[slot1 - 1], memory_order_relaxed) : 0;
+    int h = slot1 ? atomic_load_explicit(&g_swap_draw_h[slot1 - 1], memory_order_relaxed) : 0;
+    if (width) *width = w;
+    if (height) *height = h;
+    return w > 0 && h > 0;
+}
+
+unsigned winios_swapchain_slot_generation(int index) {
+    if (index < 0 || index >= WINIOS_SWAP_HWNDS) return 0;
+    return atomic_load_explicit(&g_swap_gen[index], memory_order_relaxed);
+}
+
+void winios_window_lineage(HWND hwnd, HWND root, int depth) {
+    (void)hwnd; (void)root; (void)depth;
 }

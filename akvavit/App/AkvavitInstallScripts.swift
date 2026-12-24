@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Rules for Madeira Dock's one-time installs (DockInstallers.swift), for Steam's shared
-// redistributables (AkvavitSteamRedist.swift):
+// redistributables (Steamworks Shared, which Madeira's DepotDownloader fetches):
 //
 // - A "Run Process" entry may name a batch file. Steam's Visual C++ 2015, 2019 and 2022
 //   scripts run "Microsoft Visual C++ 20xx x86.cmd", which starts vc_redist with /q and maps

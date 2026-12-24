@@ -17,8 +17,10 @@ import UserNotifications
 // entry of BGTaskSchedulerPermittedIdentifiers in Info.plist.
 //
 // Earlier iOS, or when iOS refuses the request (for example a re-signed bundle
-// whose identifier no longer matches the permitted one): the usual short
-// background grace period, then the download pauses cleanly (every finished
+// whose identifier no longer matches the permitted one): the download keeps
+// going while Madeira keeps itself running (BackgroundRun.swift, madeira.cfg
+// background-download minutes), else for the usual short background grace
+// period; then it pauses cleanly (every finished
 // chunk is journaled) and continues when Madeira is active again. A local
 // notification says so, and reports a download that finished or failed while
 // Madeira was in the background; the permission is asked for when the first
@@ -37,6 +39,8 @@ import UserNotifications
     static let shared = SteamDownloadBackground()
     /// On iOS 26 and later, Steam downloads continue in the background as a continued-processing task that iOS shows with its progress. 0: only the short grace period, then a clean pause until Madeira is active again.
     static var continuedEnabled: Bool { SteamSignIn.flag("MADEIRA_BACKGROUND_DOWNLOADS", default: true) }
+    /// When iOS ends the continued-processing task, the download keeps going while Madeira keeps itself running (background-download minutes), as on earlier iOS. 0: it pauses at once, as 0.2.100.
+    static let expiryFallback = MadeiraConfig.flag("MADEIRA_BG_EXPIRY_FALLBACK")
     /// Local notifications when a Steam download finishes, fails or pauses while Madeira is in the background (permission asked at the first download). 0: none, and no permission request.
     static var notificationsEnabled: Bool { SteamSignIn.flag("MADEIRA_DOWNLOAD_NOTIFICATIONS", default: true) }
 
@@ -53,7 +57,7 @@ import UserNotifications
         self.suffix = suffix
     }
 
-    private var graceTask: UIBackgroundTaskIdentifier = .invalid
+    private var graceTask: BackgroundRun.Token?   // BackgroundRun.swift
     private var continued: AnyObject?            // BGContinuedProcessingTask (iOS 26+)
     private var continuedPending = false
     private var registered: String?
@@ -105,6 +109,7 @@ import UserNotifications
     /// A download became active (always a user action or its queue).
     func downloadStarted(appID: Int, name: String) {
         currentName = name
+        lastSource = ""
         requestNotificationPermission()
         if #available(iOS 26.0, *), Self.continuedEnabled { submitContinued() }
         if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
@@ -115,6 +120,13 @@ import UserNotifications
 
     func progress(_ progress: SteamDownloadProgress) {
         self.progress(doneBytes: progress.doneBytes, totalBytes: progress.totalBytes)
+        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
+            let source = progress.pcName.map { progress.pcDropped ? "From Steam's servers" : "From \($0) on this network" } ?? "From Steam's servers"
+            if source != lastSource, progress.phase == .downloading {
+                lastSource = source
+                task.updateTitle("Downloading \(currentName)", subtitle: source)
+            }
+        }
     }
 
     func progress(doneBytes: UInt64, totalBytes: UInt64) {
@@ -124,6 +136,8 @@ import UserNotifications
             task.progress.completedUnitCount = Int64(clamping: min(doneBytes, totalBytes))
         }
     }
+    /// The subtitle last shown in iOS's progress UI.
+    private var lastSource = ""
 
     enum Outcome { case completed, failed(String), paused }
 
@@ -173,10 +187,26 @@ import UserNotifications
         task.progress.totalUnitCount = 1
         task.expirationHandler = { [weak self] in
             DispatchQueue.main.async {
-                self?.log("continued-processing expired; pausing downloads")
-                self?.pauseDownloads?()
-                self?.notify("Download paused", body: "Open Madeira to continue downloading.")
-                self?.finishContinued(success: false)
+                guard let self else { return }
+                // (bg-expiry-fallback, Nov 25 2026) iOS ended the task (it does not say why: a stall
+                // watchdog, the person's cancel, or system load). the maintainer, 0.2.100 iPad: it ended 2.6 s
+                // after Madeira left the screen and the download paused at once ("continued-processing
+                // expired; pausing downloads" 21:46:09), though the sheet says iOS 26 keeps it going.
+                // Now the download carries on the way it does on earlier iOS: Madeira keeps itself
+                // running (BackgroundRun.swift, background-download minutes, default 60), and pauses
+                // when that ends. env.MADEIRA_BG_EXPIRY_FALLBACK = 0: pause at once, as 0.2.100.
+                if Self.expiryFallback, self.isBackground, self.activeDownload?() == true {
+                    self.log("continued-processing expired; keeping the download going without it")
+                    self.finishContinued(success: false)
+                    self.beginGrace()
+                    if self.graceTask != nil { return }
+                    self.log("could not keep running; pausing downloads")
+                } else {
+                    self.log("continued-processing expired; pausing downloads")
+                }
+                self.pauseDownloads?()
+                self.notify("Download paused", body: "Open Madeira to continue downloading.")
+                self.finishContinued(success: false)
             }
         }
         log("continued-processing running")
@@ -194,8 +224,8 @@ import UserNotifications
     // MARK: Short grace period (all iOS versions)
 
     private func beginGrace() {
-        guard graceTask == .invalid, continued == nil, activeDownload?() == true else { return }
-        graceTask = UIApplication.shared.beginBackgroundTask(withName: "Madeira \(source) download") { [weak self] in
+        guard graceTask == nil, continued == nil, activeDownload?() == true else { return }
+        graceTask = BackgroundRun.shared.beginTask("\(source) download") { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 // Continued processing keeps the app running; only pause without it.
@@ -211,9 +241,9 @@ import UserNotifications
     }
 
     private func endGrace() {
-        guard graceTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(graceTask)
-        graceTask = .invalid
+        guard let task = graceTask else { return }
+        graceTask = nil
+        BackgroundRun.shared.endTask(task)
     }
 
     // MARK: Notifications

@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
  * Graphics driver management functions
  *
@@ -36,6 +38,7 @@
 WINE_DEFAULT_DEBUG_CHANNEL(driver);
 WINE_DECLARE_DEBUG_CHANNEL(winediag);
 
+static const struct ratio no_dpi;
 static const struct user_driver_funcs lazy_load_driver;
 static struct user_driver_funcs null_user_driver;
 static WCHAR driver_load_error[80];
@@ -67,6 +70,7 @@ extern UINT winios_OpenGLInit( UINT version, const struct opengl_funcs *opengl_f
 extern UINT madeira_ios_VulkanInit( UINT version, void *vulkan_handle,
                                const struct vulkan_driver_funcs **driver_funcs );
 
+extern struct client_surface *madeira_ios_client_surface_create( HWND hwnd, int format, BOOL raw );
 static struct user_driver_funcs winios_user_driver;
 
 /* Direct mode (no virtual desktop) has no compositor to draw the Windows
@@ -82,6 +86,12 @@ extern void winios_direct_cursor_set( unsigned int id, int w, int h, int hot_x, 
                                       const void *bgra ) __attribute__((weak));
 extern void winios_direct_cursor_show( int show ) __attribute__((weak));
 extern void winios_direct_cursor_pos( int x, int y ) __attribute__((weak));
+/* The clip rectangle with each position, and a program's own SetCursorPos as
+ * a warp (the app tells a program that draws its own cursor at Wine's cursor
+ * from one that recentres it to read motion). Weak like the rest: an app
+ * without them gets the reports above. */
+extern void winios_direct_cursor_clip( int left, int top, int right, int bottom ) __attribute__((weak));
+extern void winios_direct_cursor_warp( int x, int y ) __attribute__((weak));
 
 static int winios_desktop_mode(void);
 
@@ -104,23 +114,32 @@ static void winios_report_cursor_pos(void)
     const desktop_shm_t *desktop_shm;
     NTSTATUS status;
     int x = 0, y = 0;
+    struct rectangle clip = { 0, 0, 0, 0 };   /* read in the same consistent snapshot */
 
     while ((status = get_shared_desktop( &lock, &desktop_shm )) == STATUS_PENDING)
     {
         x = desktop_shm->cursor.x;
         y = desktop_shm->cursor.y;
+        clip = desktop_shm->cursor.clip;
     }
-    if (!status) winios_direct_cursor_pos( x, y );
+    if (status) return;
+    if (winios_direct_cursor_clip) winios_direct_cursor_clip( clip.left, clip.top, clip.right, clip.bottom );
+    winios_direct_cursor_pos( x, y );
 }
 
-/* A program moved its cursor itself (SetCursorPos). Metadata is used in both modes. */
+/* A program moved its cursor itself (SetCursorPos). Metadata is used in both modes.
+ * Reported as a warp when the app has winios_direct_cursor_warp (it tells a
+ * program that draws its own cursor at Wine's cursor from one that recentres
+ * the cursor to read motion), else as a plain position. */
 static BOOL winios_drv_set_cursor_pos( INT x, INT y )
 {
-    if (winios_direct_cursor_on()) winios_direct_cursor_pos( x, y );
+    if (!winios_direct_cursor_on()) return TRUE;
+    if (winios_direct_cursor_warp) winios_direct_cursor_warp( x, y );
+    else winios_direct_cursor_pos( x, y );
     return TRUE;
 }
 
-static void ios_foreground_if_none( const char *why );   /* madeira-bcd, MADEIRA_INPUT_FOREGROUND, below */
+static void ios_foreground_if_none( const char *why );   /* MADEIRA_INPUT_FOREGROUND, below */
 
 /* C bridge for Winios.m to inject mouse input without pulling in Wine
  * headers into Obj-C (where INPUT/HWND/etc. would conflict with UIKit
@@ -145,8 +164,8 @@ void winios_drv_post_mouse(int x, int y, unsigned int flags, unsigned int mouse_
      * Call win32u's send_hardware_message directly (same library) instead
      * of the NtUserCallHwndParam inline — we get the raw NTSTATUS and skip
      * a dispatch layer that can fail for its own reasons. */
-    ios_foreground_if_none( "an injected mouse event" );
-    NTSTATUS st = send_hardware_message( NULL, 0, &input, 0 );
+    ios_foreground_if_none( "an injected mouse event" );   /* MADEIRA_INPUT_FOREGROUND */
+    NTSTATUS st = server_send_hardware_message( NULL, 0, &input, 0 );
     {
         static unsigned cnt;
         if (cnt++ < 40)
@@ -230,7 +249,7 @@ void winios_drv_post_key(unsigned short vk, unsigned int flags)
     input.ki.dwExtraInfo = 0;
 
     ios_foreground_if_none( "an injected key" );
-    st = send_hardware_message( NULL, 0, &input, 0 );
+    st = server_send_hardware_message( NULL, 0, &input, 0 );
     {
         /* ml647: COUNT EVENTS, and never let a cap masquerade as absence. The
          * old "first 40 lines" cap was exhausted by arrow keys early in the
@@ -256,7 +275,7 @@ static void winios_text_key(unsigned short vk, unsigned int flags)
     input.ki.wVk = vk;
     input.ki.wScan = NtUserMapVirtualKeyEx( vk, MAPVK_VK_TO_VSC_EX, NtUserGetKeyboardLayout(0) ) & 0xff;
     input.ki.dwFlags = flags;
-    send_hardware_message( NULL, 0, &input, 0 );
+    server_send_hardware_message( NULL, 0, &input, 0 );
 }
 
 /* A complete pasted character is emitted on the Wine event-pump thread. */
@@ -292,9 +311,9 @@ void winios_drv_post_text(unsigned int scalar, unsigned short vk, int shift)
     {
         input.ki.wScan = units[i];
         input.ki.dwFlags = KEYEVENTF_UNICODE;
-        send_hardware_message( NULL, 0, &input, 0 );
+        server_send_hardware_message( NULL, 0, &input, 0 );
         input.ki.dwFlags |= KEYEVENTF_KEYUP;
-        send_hardware_message( NULL, 0, &input, 0 );
+        server_send_hardware_message( NULL, 0, &input, 0 );
     }
 }
 
@@ -332,9 +351,9 @@ void winios_dump_window_tree(void)
         int j, n;
 
         cls[0] = 0;
-        if (NtUserGetClassName( hwnd, FALSE, &us ) > 0)
+        if ((n = NtUserGetClassName( hwnd, FALSE, &us )) > 0)   /* win-name-class: the call returns the length and leaves us.Length alone */
         {
-            for (j = 0; j < us.Length / (int)sizeof(WCHAR) && j < 63; j++)
+            for (j = 0; j < n && j < 63; j++)
                 cls[j] = (clsW[j] >= 32 && clsW[j] < 127) ? (char)clsW[j] : '?';
             cls[j] = 0;
         }
@@ -371,9 +390,10 @@ void winios_dump_window_tree(void)
                     DWORD kstyle;
 
                     kcls[0] = 0;
-                    if (NtUserGetClassName( kids[k], FALSE, &kus ) > 0)
+                    int kn;
+                    if ((kn = NtUserGetClassName( kids[k], FALSE, &kus )) > 0)   /* win-name-class */
                     {
-                        for (j = 0; j < kus.Length / (int)sizeof(WCHAR) && j < 31; j++)
+                        for (j = 0; j < kn && j < 31; j++)
                             kcls[j] = (kclsW[j] >= 32 && kclsW[j] < 127) ? (char)kclsW[j] : '?';
                         kcls[j] = 0;
                     }
@@ -573,6 +593,7 @@ extern void winios_window_frame( HWND hwnd, int x, int y, int w, int h, int visi
 extern void winios_window_visibility( HWND hwnd, int visible ) __attribute__((weak));
 extern void winios_window_geometry( HWND hwnd, int x, int y, int w, int h,
                                     int cx, int cy, int cw, int ch ) __attribute__((weak));
+extern void winios_window_lineage( HWND hwnd, HWND root, int depth ) __attribute__((weak));
 extern void winios_cursor_set( unsigned int id, int w, int h, int hot_x, int hot_y,
                                const void *bgra ) __attribute__((weak));
 extern void winios_cursor_show( int show ) __attribute__((weak));
@@ -696,7 +717,7 @@ static int winios_desktop_mode(void)
 /* Game-mode windows. Outside desktop mode a window got win32u's offscreen
  * surface and its position never reached the app, so a launcher or a message
  * box a game opens before (or instead of) its 3D window was drawn nowhere:
- * Ghost of Tsushima's Play / Options launcher and its "No installed graphics
+ * a game's Play / Options launcher and its "No installed graphics
  * card" box. Both gates open for a game session too; the app side (Winios.m)
  * draws only top-level windows that do not cover the whole guest desktop and
  * do not present through Metal, so a game's own window never covers its
@@ -746,7 +767,7 @@ static void winios_note_dialog_thread( HWND hwnd, const RECT *visible )
     if (visible->right - visible->left < 32 || visible->bottom - visible->top < 32) return;
     if (!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE)) return;
     if (get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return;
-    screen = get_virtual_screen_rect( 0, MDT_DEFAULT );
+    screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
     if (visible->left <= screen.left && visible->top <= screen.top &&
         visible->right >= screen.right && visible->bottom >= screen.bottom) return;
     winios_thread_shows_dialog = 1;
@@ -755,6 +776,110 @@ static void winios_note_dialog_thread( HWND hwnd, const RECT *visible )
                  "the game; its message waits now wake every 16 ms to take taps and keys "
                  "(MADEIRA_GAME_INPUT_WAKE=0 disables)\n", (int)GetCurrentThreadId(), hwnd,
                  (int)visible->left, (int)visible->top, (int)visible->right, (int)visible->bottom );
+}
+
+/* Game mode, a dialog left off the screen. amakanoPE_kor.exe (a KiriKiri
+ * visual novel, report 2026-11-16_09-10-02, build v0.13.1) opens a two-button
+ * screen-mode dialog before its game window and centres it itself on an empty
+ * rectangle: the 255x86 box went to {-127,-43,128,43}, its default button
+ * wholly off the 1920x1080 desktop, the rest a 31x10 pt speck in a corner of
+ * the phone. It was also shown without activation, so nothing was foreground
+ * and the Return key of the keyboard button went nowhere (as for the D3D12
+ * menu under MADEIRA_INPUT_FOREGROUND). The game sat in the modal loop until
+ * it was quit. A window manager keeps such a box reachable, so: a visible,
+ * captioned top-level window smaller than the virtual screen that is shown
+ * or moved partly outside it is moved to the centre of the screen by its own
+ * thread at its next message poll (the modal loop polls every 16 ms,
+ * winios_note_dialog_thread) and made foreground unless it already is, which
+ * gives its default button the keyboard. At most twice per window, so a
+ * program that puts it back is not fought. Windows already on the screen,
+ * child windows and full-screen game windows are never touched.
+ * MADEIRA_DIALOG_ONSCREEN=0 turns this off. Logs [dlg-onscreen] (16 lines). */
+static __thread HWND ios_offscreen_dialog;
+static __thread HWND ios_offscreen_last;
+static __thread unsigned int ios_offscreen_moves;
+
+static int ios_dialog_onscreen_enabled(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *env = getenv( "MADEIRA_DIALOG_ONSCREEN" );  /* Default on: a game-mode dialog shown partly off the screen is moved to its centre and made foreground; 0 = off. */
+        on = !(env && env[0] == '0' && !env[1]);
+    }
+    return on;
+}
+
+/* 1, with the new top-left corner in *x / *y, when the window {left,top,right,bottom}
+ * is partly outside the screen and smaller than it both ways: centred on the
+ * screen. 0 for a window on the screen, a tiny one, or one as large as the screen. */
+static int ios_dialog_onscreen_target( int left, int top, int right, int bottom, int screen_left, int screen_top,
+                                       int screen_right, int screen_bottom, int *x, int *y )
+{
+    int w = right - left, h = bottom - top;
+    int sw = screen_right - screen_left, sh = screen_bottom - screen_top;
+
+    if (w < 32 || h < 32 || w >= sw || h >= sh) return 0;
+    if (left >= screen_left && top >= screen_top && right <= screen_right && bottom <= screen_bottom) return 0;
+    /* Wholly off the screen: left alone, a program may park a window there on purpose. */
+    if (right <= screen_left || bottom <= screen_top || left >= screen_right || top >= screen_bottom) return 0;
+    *x = screen_left + (sw - w) / 2;
+    *y = screen_top + (sh - h) / 2;
+    return 1;
+}
+
+/* From winios_drv_window_pos_changed (game mode, a visible top-level window
+ * with a surface), on any thread: only the window's own thread acts on it. */
+static void ios_note_offscreen_dialog( HWND hwnd, const RECT *window )
+{
+    DWORD style;
+    RECT screen;
+    int x, y;
+
+    if (!ios_dialog_onscreen_enabled()) return;
+    style = get_window_long( hwnd, GWL_STYLE );
+    if ((style & (WS_CHILD | WS_MINIMIZE)) || !(style & WS_VISIBLE) || (style & WS_CAPTION) != WS_CAPTION) return;
+    if (get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return;
+    if (hwnd == ios_offscreen_last && ios_offscreen_moves >= 2) return;
+    screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
+    if (!ios_dialog_onscreen_target( window->left, window->top, window->right, window->bottom,
+                                     screen.left, screen.top, screen.right, screen.bottom, &x, &y )) return;
+    ios_offscreen_dialog = hwnd;
+}
+
+/* From winios_drv_process_events, outside any SetWindowPos of the window. */
+static void ios_apply_offscreen_dialog(void)
+{
+    static unsigned int said;
+    HWND hwnd = ios_offscreen_dialog, fg;
+    RECT rect, screen;
+    BOOL moved, front = FALSE;
+    int x, y;
+
+    ios_offscreen_dialog = 0;
+    if (!is_window( hwnd ) || !is_window_visible( hwnd )) return;
+    if (!get_window_rect( hwnd, &rect, get_thread_dpi() )) return;
+    screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
+    if (!ios_dialog_onscreen_target( rect.left, rect.top, rect.right, rect.bottom,
+                                     screen.left, screen.top, screen.right, screen.bottom, &x, &y )) return;
+    if (hwnd != ios_offscreen_last)
+    {
+        ios_offscreen_last = hwnd;
+        ios_offscreen_moves = 0;
+    }
+    if (ios_offscreen_moves >= 2) return;
+    ios_offscreen_moves++;
+    moved = NtUserSetWindowPos( hwnd, 0, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE );
+    if ((fg = NtUserGetForegroundWindow()) != hwnd && !(get_window_long( hwnd, GWL_STYLE ) & WS_DISABLED))
+        front = set_foreground_window( hwnd, FALSE, TRUE );
+    if (__atomic_fetch_add( &said, 1, __ATOMIC_RELAXED ) < 16)
+        dprintf( 2, "[dlg-onscreen] hwnd=%p was at {%d,%d,%d,%d}, partly off the screen {%d,%d,%d,%d}: "
+                 "moved to %d,%d ok=%d (move %u of 2); foreground was %p, made it foreground ok=%d "
+                 "(MADEIRA_DIALOG_ONSCREEN=0 disables)\n", hwnd,
+                 (int)rect.left, (int)rect.top, (int)rect.right, (int)rect.bottom,
+                 (int)screen.left, (int)screen.top, (int)screen.right, (int)screen.bottom,
+                 x, y, (int)moved, ios_offscreen_moves, fg, (int)front );
 }
 
 /* Activation of a full-screen window when it is shown. iOS has no window
@@ -802,7 +927,7 @@ static void ios_note_fullscreen_show( HWND hwnd, UINT swp_flags, const RECT *vis
     if (get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE) return;
     if (NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window()) return;
     if (get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) return;
-    screen = get_virtual_screen_rect( 0, MDT_DEFAULT );
+    screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
     if (visible->left > screen.left || visible->top > screen.top ||
         visible->right < screen.right || visible->bottom < screen.bottom) return;
     ios_show_foreground = hwnd;
@@ -826,14 +951,198 @@ static void ios_apply_fullscreen_foreground(void)
                  hwnd, (unsigned)pid, fg, (unsigned)fg_pid, ok );
 }
 
+/* iOS-Madeira: [win-create] and [tiny-win]. Some programs keep a top-level
+ * window of exactly 132x38 -- Wine's minimum size of a captioned window
+ * (SM_CXMINTRACK x SM_CYMINTRACK, hard-coded in sysparams_ios.c) -- and nothing
+ * ever sizes it, so their swapchain draws a full-size picture into a layer a
+ * few points across. A window created below that minimum is grown to it by
+ * NtUserCreateWindowEx on Windows as well, and most programs then size it
+ * themselves (launchers and installers do: 132x38 first, their real size a
+ * moment later). These never do, and the logs cannot say whether they asked
+ * for a small window or for a large one that was clamped, so:
+ *
+ *  [win-create]  one line per top-level window (24 at most) whose created size
+ *      differs from what the program asked for: the requested rectangle (the
+ *      window's normal_rect as NtUserCreateWindowEx stored it, before the
+ *      clamp), the actual one, and which way the clamp went. Log only.
+ *  [tiny-win]  a window a swapchain presents into whose client area stays under
+ *      160x120 while the swapchain's drawable is at least 320x200, for 3 s.
+ *      Logged the first time per window, whatever the switch says. With
+ *      env.MADEIRA_TINY_WINDOW_FIX = 1 the window is also sized to the virtual
+ *      screen, which is what a fullscreen swapchain does to its window on
+ *      Windows (DXGI's SetFullscreenState); this covers a swapchain that never
+ *      asks for fullscreen. Off by default: it only helps a program that sits
+ *      in such a window for seconds, and nothing else is touched. At most two
+ *      resizes per window.
+ *      It needs the desktop compositor's drawable size (Winios.m's swapchain
+ *      table: winios_swapchain_hwnd_at / _drawable / _slot_generation, weak
+ *      here); without them, and in a game-mode session, nothing is polled. */
+extern void *winios_swapchain_hwnd_at( int index ) __attribute__((weak));
+extern int winios_swapchain_drawable( void *hwnd, int *width, int *height ) __attribute__((weak));
+extern unsigned winios_swapchain_slot_generation( int index ) __attribute__((weak));
+#define IOS_TINY_SLOTS 32   /* Winios.m's WINIOS_SWAP_HWNDS */
+
+/* Read each time (only after a window has been tiny for 3 s): the app clears the variable at the end of a
+ * session and a later session of the same app run sets its own. */
+static int ios_tiny_fix_enabled(void)
+{
+    const char *env = getenv( "MADEIRA_TINY_WINDOW_FIX" );  /* 1: a swapchain's window left under 160x120 is sized to the screen */
+
+    return env && env[0] == '1' && !env[1];
+}
+
+/* A swapchain window's client area is "tiny" when it is under 160x120 while the
+ * swapchain draws a picture of at least 320x200: nothing a program that draws
+ * 320x200 or more means to show in 160x120. */
+static int ios_tiny_window_is_tiny( int client_w, int client_h, int drawable_w, int drawable_h )
+{
+    return client_w < 160 && client_h < 120 && drawable_w >= 320 && drawable_h >= 200;
+}
+
+static unsigned long long ios_tiny_now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime( CLOCK_MONOTONIC, &ts );
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+
+static struct ios_tiny_state
+{
+    HWND hwnd;                    /* the window the slot's state is about */
+    unsigned gen;                 /* Winios.m's slot generation when it was taken (HWND values are reused) */
+    unsigned long long since_ns;  /* first seen tiny; 0 = not tiny */
+    unsigned said;                /* [tiny-win] detection lines */
+    unsigned tries;               /* resizes made */
+} ios_tiny_state[IOS_TINY_SLOTS];
+static __thread unsigned ios_tiny_calls;
+static __thread unsigned long long ios_tiny_next_ns;
+
+/* From winios_drv_process_events, on the window's own thread: about twice a
+ * second, look at the swapchain windows this thread owns. */
+static void ios_tiny_window_poll(void)
+{
+    unsigned long long now;
+    int i;
+
+    if (!winios_swapchain_hwnd_at || !winios_swapchain_drawable || !winios_swapchain_slot_generation) return;
+    if ((++ios_tiny_calls & 63) != 0) return;   /* a poll runs thousands of times a second */
+    now = ios_tiny_now_ns();
+    if (now < ios_tiny_next_ns) return;
+    ios_tiny_next_ns = now + 500000000ull;
+
+    for (i = 0; i < IOS_TINY_SLOTS; i++)
+    {
+        struct ios_tiny_state *st = &ios_tiny_state[i];
+        HWND hwnd = winios_swapchain_hwnd_at( i );
+        RECT client, screen;
+        int dw = 0, dh = 0, cw, ch;
+        DWORD style;
+
+        if (!hwnd || !is_window( hwnd ) || get_window_thread( hwnd, NULL ) != GetCurrentThreadId()) continue;
+        if (st->hwnd != hwnd || st->gen != winios_swapchain_slot_generation( i ))
+        {
+            memset( st, 0, sizeof(*st) );
+            st->hwnd = hwnd;
+            st->gen = winios_swapchain_slot_generation( i );
+        }
+        style = get_window_long( hwnd, GWL_STYLE );
+        if ((style & (WS_CHILD | WS_MINIMIZE)) || !(style & WS_VISIBLE) || !is_window_visible( hwnd ) ||
+            NtUserGetAncestor( hwnd, GA_PARENT ) != get_desktop_window() ||
+            !get_client_rect( hwnd, &client, get_thread_dpi() ) ||
+            !winios_swapchain_drawable( hwnd, &dw, &dh ))
+        {
+            st->since_ns = 0;
+            continue;
+        }
+        cw = client.right - client.left;
+        ch = client.bottom - client.top;
+        if (!ios_tiny_window_is_tiny( cw, ch, dw, dh ))
+        {
+            st->since_ns = 0;
+            continue;
+        }
+        if (!st->since_ns) st->since_ns = now;
+        if (now - st->since_ns < 3000000000ull) continue;
+
+        if (!st->said++)
+            dprintf( 2, "[tiny-win] hwnd=%p style=%08x: the swapchain draws %dx%d px into a window whose client area has "
+                     "stayed %dx%d for %.1f s%s\n", hwnd, (unsigned)style, dw, dh, cw, ch,
+                     (double)(now - st->since_ns) / 1e9,
+                     ios_tiny_fix_enabled() ? "; env.MADEIRA_TINY_WINDOW_FIX = 1 sizes it to the screen"
+                                            : " (env.MADEIRA_TINY_WINDOW_FIX = 1 would size it to the screen)" );
+        if (!ios_tiny_fix_enabled() || st->tries >= 2) continue;
+
+        st->tries++;
+        screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
+        if (screen.right - screen.left < 320 || screen.bottom - screen.top < 200)
+        {
+            dprintf( 2, "[tiny-win] hwnd=%p: the virtual screen %dx%d is too small to size it to\n", hwnd,
+                     (int)(screen.right - screen.left), (int)(screen.bottom - screen.top) );
+            continue;
+        }
+        {
+            BOOL ok = NtUserSetWindowPos( hwnd, 0, screen.left, screen.top, screen.right - screen.left,
+                                          screen.bottom - screen.top, SWP_NOZORDER | SWP_NOACTIVATE );
+            RECT after = {0};
+
+            get_client_rect( hwnd, &after, get_thread_dpi() );
+            dprintf( 2, "[tiny-win] hwnd=%p: sized to the virtual screen {%d,%d,%d,%d} ok=%d, client area now %dx%d "
+                     "(try %u of 2; MADEIRA_TINY_WINDOW_FIX=0 turns this off)\n", hwnd,
+                     (int)screen.left, (int)screen.top, (int)screen.right, (int)screen.bottom, (int)ok,
+                     (int)(after.right - after.left), (int)(after.bottom - after.top), st->tries );
+        }
+        st->since_ns = 0;
+    }
+}
+
 /* pProcessEvents: runs on every message poll of a wine thread (message_ios.c
  * process_driver_events), so a window's own thread gets here right after it
  * was shown. */
 static BOOL winios_drv_process_events( DWORD mask )
 {
     if (ios_show_foreground) ios_apply_fullscreen_foreground();
+    if (ios_offscreen_dialog) ios_apply_offscreen_dialog();
     ios_foreground_if_none( "a message poll" );
+    ios_tiny_window_poll();
     return winios_pProcessEvents ? winios_pProcessEvents( mask ) : FALSE;
+}
+
+/* pCreateWindow wrapper: the [win-create] line above, then Winios.m's hook. It
+ * runs on the creating thread after NtUserCreateWindowEx's first size and before
+ * WM_CREATE returns to the program; normal_rect still holds the requested
+ * rectangle (only GetWindowPlacement and SetWindowPlacement rewrite it). */
+static BOOL winios_drv_create_window( HWND hwnd )
+{
+    static unsigned said;
+
+    if (__atomic_load_n( &said, __ATOMIC_RELAXED ) < 24 && NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window() &&
+        !(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD))
+    {
+        WND *win = get_win_ptr( hwnd );
+
+        if (win && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
+        {
+            RECT req = win->normal_rect, cur = {0};
+            int rw, rh, cw, ch;
+
+            release_win_ptr( win );
+            get_window_rect( hwnd, &cur, get_thread_dpi() );
+            rw = req.right - req.left;
+            rh = req.bottom - req.top;
+            cw = cur.right - cur.left;
+            ch = cur.bottom - cur.top;
+            if ((rw != cw || rh != ch) && __atomic_fetch_add( &said, 1, __ATOMIC_RELAXED ) < 24)
+                dprintf( 2, "[win-create] hwnd=%p style=%08x ex=%08x requested={%d,%d,%d,%d} (%dx%d) "
+                         "actual={%d,%d,%d,%d} (%dx%d)%s tid=%04x\n", hwnd,
+                         (unsigned)get_window_long( hwnd, GWL_STYLE ), (unsigned)get_window_long( hwnd, GWL_EXSTYLE ),
+                         (int)req.left, (int)req.top, (int)req.right, (int)req.bottom, rw, rh,
+                         (int)cur.left, (int)cur.top, (int)cur.right, (int)cur.bottom, cw, ch,
+                         (cw > rw || ch > rh) ? " grown to the minimum window size" : " cut to the maximum window size",
+                         (int)GetCurrentThreadId() );
+        }
+    }
+    return winios_pCreateWindow ? winios_pCreateWindow( hwnd ) : TRUE;
 }
 
 /* ml505 probe. This hook was a pure stub: wine hands the driver the
@@ -912,14 +1221,15 @@ static void winios_surface_destroy( struct window_surface *surface )
 
 static const struct window_surface_funcs winios_surface_funcs =
 {
-    winios_surface_set_clip,
-    winios_surface_flush,
-    winios_surface_destroy
+    .size = sizeof(struct window_surface),
+    .set_clip = winios_surface_set_clip,
+    .flush = winios_surface_flush,
+    .destroy = winios_surface_destroy,
 };
 
-/* madeira-bcd: [swap-win] WHAT HAPPENS TO A SWAPCHAIN'S WINDOW. Red Dead
- * Redemption 2 hangs when its Screen Type is switched to Windowed Borderless
- * (owner, 2026-10-08); the switch restyles, moves and re-activates the window
+/* iOS-Madeira: [swap-win] WHAT HAPPENS TO A SWAPCHAIN'S WINDOW. A title
+ * can hang when its screen type is switched to windowed borderless; the
+ * switch restyles, moves and re-activates the window
  * its swapchain presents into, and the logs said nothing about that window
  * ([win-pos] stops at its 1200th line and has no style or activation). Winios.m
  * keeps the windows a swapchain made its Metal view for (IOSDisplayShim reports
@@ -1032,7 +1342,7 @@ static BOOL winios_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *sur
      * surface copied to the app at every flush (about 8 MB at 1080p). */
     if (!winios_desktop_mode())
     {
-        RECT screen = get_virtual_screen_rect( 0, MDT_DEFAULT );
+        RECT screen = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
         if (surface_rect->right - surface_rect->left >= screen.right - screen.left &&
             surface_rect->bottom - surface_rect->top >= screen.bottom - screen.top)
             return FALSE;
@@ -1050,8 +1360,7 @@ static BOOL winios_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *sur
     info->bmiHeader.biSizeImage   = surface_rect->right * surface_rect->bottom * 4;
     info->bmiHeader.biCompression = BI_RGB;
 
-    *window_surface = window_surface_create( sizeof(struct window_surface), &winios_surface_funcs,
-                                             hwnd, surface_rect, info, 0 );
+    *window_surface = window_surface_create( &winios_surface_funcs, hwnd, surface_rect, info, 0 );
     if (previous) window_surface_release( previous );
 
     {
@@ -1083,7 +1392,7 @@ static BOOL winios_drv_screen_rects( HWND hwnd, const struct window_rects *new_r
 {
     struct window_rects screen, parent;
     HWND ancestor = NtUserGetAncestor( hwnd, GA_PARENT );
-    UINT raw_dpi = 0;
+    struct ratio raw_dpi = {0}, dpi;
     int x, y;
 
     if (new_rects && (!ancestor || ancestor == get_desktop_window()))
@@ -1091,7 +1400,8 @@ static BOOL winios_drv_screen_rects( HWND hwnd, const struct window_rects *new_r
         *rects = *new_rects;
         return TRUE;
     }
-    if (!get_win_monitor_dpi( hwnd, &raw_dpi ) || !raw_dpi ||
+    dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
+    if (!dpi.num || !raw_dpi.num ||
         !get_window_rects( hwnd, COORDS_SCREEN, &screen, raw_dpi )) return FALSE;
     if (!new_rects)
     {
@@ -1110,6 +1420,63 @@ static BOOL winios_drv_screen_rects( HWND hwnd, const struct window_rects *new_r
     OffsetRect( &rects->visible, screen.visible.left - parent.visible.left,
                 screen.visible.top - parent.visible.top );
     return TRUE;
+}
+
+/* Desktop mode: tell the compositor each window's top-level ancestor and depth
+ * (winios_window_lineage, weak), so a child window's own layer is ordered with
+ * its family instead of on its own. MADEIRA_WINDOW_LINEAGE=0 turns it off. */
+static int winios_lineage_enabled(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+    {
+        const char *e = getenv( "MADEIRA_WINDOW_LINEAGE" );  /* 1: report window lineage to the desktop compositor (off by default; this app's hook is a stub) */
+        enabled = winios_window_lineage && e && e[0] == '1' && !e[1];
+    }
+    return enabled;
+}
+
+static void winios_drv_note_lineage( HWND hwnd )
+{
+    HWND desktop, cur, parent, root = 0;
+    int depth = 0;
+
+    if (!winios_lineage_enabled() || !hwnd) return;
+    desktop = get_desktop_window();
+    for (cur = hwnd; depth < 16; depth++)
+    {
+        parent = NtUserGetAncestor( cur, GA_PARENT );
+        if (!parent || parent == desktop || parent == cur) break;
+        root = parent;
+        cur = parent;
+    }
+    winios_window_lineage( hwnd, depth > 0 ? root : 0, depth );
+}
+
+static void winios_drv_note_lineage_tree( HWND hwnd, UINT swp_flags )
+{
+    HWND *children;
+    ULONG capacity = 128, count, i;
+    NTSTATUS status;
+
+    if (!winios_lineage_enabled() || !hwnd) return;
+    winios_drv_note_lineage( hwnd );
+    if ((swp_flags & SWP_NOMOVE) && (swp_flags & SWP_NOSIZE) &&
+        !(swp_flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_HIDEWINDOW)))
+        return;
+    for (;;)
+    {
+        if (!(children = malloc( capacity * sizeof(*children) ))) return;
+        status = NtUserBuildHwndList( 0, hwnd, TRUE, TRUE, 0, capacity, children, &count );
+        if (!status) break;
+        free( children );
+        if (status != STATUS_BUFFER_TOO_SMALL || count <= capacity) return;
+        capacity = count;
+    }
+    for (i = 0; i + 1 < count; i++)
+        winios_drv_note_lineage( children[i] );
+    free( children );
 }
 
 /* A parent move/show/hide does not send WindowPosChanged to every child.
@@ -1192,7 +1559,11 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
                              (int)v->left, (int)v->top, (int)v->right, (int)v->bottom );
             }
         }
-        if (visible && surface && winios_game_windows()) winios_note_dialog_thread( hwnd, v );
+        if (visible && surface && winios_game_windows())
+        {
+            winios_note_dialog_thread( hwnd, v );
+            ios_note_offscreen_dialog( hwnd, &new_rects->window );
+        }
     }
     /* ml505: z-order and geometry churn. If the three same-rect siblings are
      * being reordered, the topmost changes and the surface shows whichever
@@ -1200,6 +1571,7 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
      * insert_after names the z-order move; surface tells us which windows
      * share one. Skip empty rects (the 1x1 IME/message windows) so the
      * signal is not buried. */
+    if (winios_desktop_mode()) winios_drv_note_lineage_tree( hwnd, swp_flags );
     if (!IsRectEmpty( &new_rects->visible ))
     {
         static unsigned pos_n;
@@ -1226,9 +1598,9 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
                 UNICODE_STRING us = { 0, sizeof(clsW), clsW };
                 int j, tn;
                 cls[0] = 0;
-                if (NtUserGetClassName( hwnd, FALSE, &us ) > 0)
+                if ((tn = NtUserGetClassName( hwnd, FALSE, &us )) > 0)   /* win-name-class: us.Length is never set by the call */
                 {
-                    for (j = 0; j < us.Length / (int)sizeof(WCHAR) && j < 63; j++)
+                    for (j = 0; j < tn && j < 63; j++)
                         cls[j] = (clsW[j] >= 32 && clsW[j] < 127) ? (char)clsW[j] : '?';
                     cls[j] = 0;
                 }
@@ -1237,7 +1609,7 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
                     txt[j] = (txtW[j] >= 32 && txtW[j] < 127) ? (char)txtW[j] : '?';
                 txt[j] = 0;
                 if (cls[0] || txt[0])
-                    dprintf( 2, "[win-name] #%u hwnd=%p class='%s' text=\"%s\" rev=ml853\n", n, hwnd, cls, txt );
+                    dprintf( 2, "[win-name] #%u hwnd=%p class='%s' text=\"%s\" rev=ml853c\n", n, hwnd, cls, txt );
             }
         }
     }
@@ -1260,7 +1632,7 @@ static void winios_drv_window_pos_changed( HWND hwnd, HWND insert_after, HWND ow
     if (winios_pWindowPosChanged)
         winios_pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, new_rects, surface );
 
-    {   /* madeira-bcd: [swap-win] */
+    {   /* iOS-Madeira: [swap-win] */
         int slot = winios_swap_win( hwnd );
         if (slot) winios_swap_win_pos( slot, hwnd, insert_after, swp_flags, new_rects );
     }
@@ -1479,14 +1851,14 @@ static INT nulldrv_GetDeviceCaps( PHYSDEV dev, INT cap )
     case DESKTOPHORZRES:
         if (NtGdiGetDeviceCaps( dev->hdc, TECHNOLOGY ) == DT_RASDISPLAY)
         {
-            RECT rect = get_virtual_screen_rect( 0, MDT_DEFAULT );
+            RECT rect = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
             return rect.right - rect.left;
         }
         return NtGdiGetDeviceCaps( dev->hdc, HORZRES );
     case DESKTOPVERTRES:
         if (NtGdiGetDeviceCaps( dev->hdc, TECHNOLOGY ) == DT_RASDISPLAY)
         {
-            RECT rect = get_virtual_screen_rect( 0, MDT_DEFAULT );
+            RECT rect = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
             return rect.bottom - rect.top;
         }
         return NtGdiGetDeviceCaps( dev->hdc, VERTRES );
@@ -1513,10 +1885,9 @@ static INT nulldrv_GetDeviceCaps( PHYSDEV dev, INT cap )
     }
 }
 
-static BOOL nulldrv_GetDeviceGammaRamp( PHYSDEV dev, void *ramp )
+static UINT nulldrv_GetDeviceGammaRamp( PHYSDEV dev, void *ramp )
 {
-    RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
-    return FALSE;
+    return -1; /* use default implementation */
 }
 
 static DWORD nulldrv_GetFontData( PHYSDEV dev, DWORD table, DWORD offset, LPVOID buffer, DWORD length )
@@ -1712,10 +2083,9 @@ static void nulldrv_SetDeviceClipping( PHYSDEV dev, HRGN rgn )
 {
 }
 
-static BOOL nulldrv_SetDeviceGammaRamp( PHYSDEV dev, void *ramp )
+static UINT nulldrv_SetDeviceGammaRamp( PHYSDEV dev, void *ramp )
 {
-    RtlSetLastWin32Error( ERROR_INVALID_PARAMETER );
-    return FALSE;
+    return -1; /* use default implementation */
 }
 
 static COLORREF nulldrv_SetPixel( PHYSDEV dev, INT x, INT y, COLORREF color )
@@ -1897,9 +2267,9 @@ static void nulldrv_ReleaseKbdTables( const KBDTABLES *tables )
 {
 }
 
-static UINT nulldrv_ImeProcessKey( HIMC himc, UINT wparam, UINT lparam, const BYTE *state )
+static UINT nulldrv_ImeToAsciiEx( UINT vkey, UINT vsc, const BYTE *state, void *update )
 {
-    return 0;
+    return STATUS_NOT_IMPLEMENTED;
 }
 
 static void nulldrv_NotifyIMEStatus( HWND hwnd, UINT status )
@@ -2039,7 +2409,7 @@ static BOOL nodrv_CreateWindow( HWND hwnd )
     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
 
     /* HWND_MESSAGE windows don't need a graphics driver */
-    if (!parent || parent == UlongToHandle( NtUserGetThreadInfo()->msg_window )) return TRUE;
+    if (!parent || parent == get_user_thread_info()->msg_window) return TRUE;
     if (warned++) return FALSE;
 
     ERR_(winediag)( "Application tried to create a window, but no driver could be loaded.\n" );
@@ -2083,7 +2453,7 @@ static BOOL nulldrv_ScrollDC( HDC hdc, INT dx, INT dy, HRGN update )
                         hdc, rect.left - dx, rect.top - dy, SRCCOPY, 0, 0 );
 }
 
-static void nulldrv_SetCapture( HWND hwnd, UINT flags )
+static void nulldrv_SetCapture( HWND hwnd, UINT flags, HWND previous )
 {
 }
 
@@ -2151,6 +2521,36 @@ static BOOL nulldrv_GetWindowStyleMasks( HWND hwnd, UINT style, UINT ex_style, U
 static BOOL nulldrv_GetWindowStateUpdates( HWND hwnd, UINT *state_cmd, UINT *swp_flags, RECT *rect, HWND *foreground )
 {
     return FALSE;
+}
+
+static void nulldrv_surface_destroy( struct client_surface *client )
+{
+}
+
+static void nulldrv_surface_detach( struct client_surface *client )
+{
+}
+
+static void nulldrv_surface_update( struct client_surface *client )
+{
+}
+
+static void nulldrv_surface_present( struct client_surface *client, HDC hdc )
+{
+}
+
+static const struct client_surface_funcs nulldrv_surface_funcs =
+{
+    .size = sizeof(struct client_surface),
+    .destroy = nulldrv_surface_destroy,
+    .detach = nulldrv_surface_detach,
+    .update = nulldrv_surface_update,
+    .present = nulldrv_surface_present,
+};
+
+static struct client_surface *nulldrv_CreateClientSurface( HWND hwnd, int pixel_format, BOOL raw )
+{
+    return client_surface_create( &nulldrv_surface_funcs, hwnd, pixel_format, raw );
 }
 
 static BOOL nulldrv_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
@@ -2312,7 +2712,7 @@ static void load_display_driver(void)
          * with no implementation linked (weak ref == NULL) stay NULL
          * and SET_USER_FUNC falls back to nulldrv_*. Real impls live
          * in app/Madeira/Winios/Winios.m and link in via Madeira.app. */
-        if (winios_pCreateWindow)        winios_user_driver.pCreateWindow        = winios_pCreateWindow;
+        if (winios_pCreateWindow)        winios_user_driver.pCreateWindow        = winios_drv_create_window;   /* [win-create] */
         if (winios_pDestroyWindow)       winios_user_driver.pDestroyWindow       = winios_pDestroyWindow;
         if (winios_pProcessEvents)       winios_user_driver.pProcessEvents       = winios_drv_process_events;
         if (winios_desktop_mode())       winios_user_driver.pSetCursor           = winios_drv_set_cursor;
@@ -2327,7 +2727,7 @@ static void load_display_driver(void)
          * forwards plain ints to Winios.m's layer compositor */
         if (winios_pWindowPosChanged || winios_window_frame)
             winios_user_driver.pWindowPosChanged = winios_drv_window_pos_changed;
-        /* madeira-bcd: [swap-win] logging around a swapchain's window; each
+        /* iOS-Madeira: [swap-win] logging around a swapchain's window; each
          * does what the null driver's does (nothing, or TRUE) */
         if (winios_swapchain_hwnd && winios_swapchain_take)
         {
@@ -2356,6 +2756,9 @@ static void load_display_driver(void)
         /* Vulkan surfaces on Metal (vulkan_ios.c). win32u calls it only after a
          * Vulkan library was loaded, which needs MADEIRA_VULKAN_LIBRARY. */
         winios_user_driver.pVulkanInit = madeira_ios_VulkanInit;
+        /* Wine 11.22: client surfaces come from the user driver; ours can
+         * carry the window's Metal layer for Vulkan (vulkan_surface_ios.c). */
+        winios_user_driver.pCreateClientSurface = madeira_ios_client_surface_create;
         __wine_set_user_driver( &winios_user_driver, WINE_GDI_DRIVER_VERSION );
 #else
         __wine_set_user_driver( &null_user_driver, WINE_GDI_DRIVER_VERSION );
@@ -2437,17 +2840,17 @@ static const KBDTABLES *loaderdrv_KbdLayerDescriptor( HKL layout )
 
 static void loaderdrv_ReleaseKbdTables( const KBDTABLES *tables )
 {
-    return load_driver()->pReleaseKbdTables( tables );
+    load_driver()->pReleaseKbdTables( tables );
 }
 
-static UINT loaderdrv_ImeProcessKey( HIMC himc, UINT wparam, UINT lparam, const BYTE *state )
+static UINT loaderdrv_ImeToAsciiEx( UINT vkey, UINT vsc,const BYTE *state, void *update )
 {
-    return load_driver()->pImeProcessKey( himc, wparam, lparam, state );
+    return load_driver()->pImeToAsciiEx( vkey, vsc, state, update );
 }
 
 static void loaderdrv_NotifyIMEStatus( HWND hwnd, UINT status )
 {
-    return load_driver()->pNotifyIMEStatus( hwnd, status );
+    load_driver()->pNotifyIMEStatus( hwnd, status );
 }
 
 static BOOL loaderdrv_SetIMECompositionRect( HWND hwnd, RECT rect )
@@ -2597,7 +3000,7 @@ static const struct user_driver_funcs lazy_load_driver =
     loaderdrv_VkKeyScanEx,
     loaderdrv_KbdLayerDescriptor,
     loaderdrv_ReleaseKbdTables,
-    loaderdrv_ImeProcessKey,
+    loaderdrv_ImeToAsciiEx,
     loaderdrv_NotifyIMEStatus,
     loaderdrv_SetIMECompositionRect,
     /* cursor/icon functions */
@@ -2645,6 +3048,7 @@ static const struct user_driver_funcs lazy_load_driver =
     nulldrv_WindowPosChanging,
     nulldrv_GetWindowStyleMasks,
     nulldrv_GetWindowStateUpdates,
+    nulldrv_CreateClientSurface,
     nulldrv_CreateWindowSurface,
     nulldrv_MoveWindowBits,
     nulldrv_WindowPosChanged,
@@ -2701,7 +3105,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(VkKeyScanEx);
     SET_USER_FUNC(KbdLayerDescriptor);
     SET_USER_FUNC(ReleaseKbdTables);
-    SET_USER_FUNC(ImeProcessKey);
+    SET_USER_FUNC(ImeToAsciiEx);
     SET_USER_FUNC(NotifyIMEStatus);
     SET_USER_FUNC(SetIMECompositionRect);
     SET_USER_FUNC(DestroyCursorIcon);
@@ -2744,6 +3148,7 @@ void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version
     SET_USER_FUNC(WindowPosChanging);
     SET_USER_FUNC(GetWindowStyleMasks);
     SET_USER_FUNC(GetWindowStateUpdates);
+    SET_USER_FUNC(CreateClientSurface);
     SET_USER_FUNC(CreateWindowSurface);
     SET_USER_FUNC(MoveWindowBits);
     SET_USER_FUNC(WindowPosChanged);
@@ -2781,35 +3186,6 @@ INT WINAPI NtGdiExtEscape( HDC hdc, WCHAR *driver, int driver_id, INT escape, IN
     ret = physdev->funcs->pExtEscape( physdev, escape, input_size, input, output_size, output );
     release_dc_ptr( dc );
     return ret;
-}
-
-static void nulldrv_surface_destroy( struct client_surface *client )
-{
-}
-
-static void nulldrv_surface_detach( struct client_surface *client )
-{
-}
-
-static void nulldrv_surface_update( struct client_surface *client )
-{
-}
-
-static void nulldrv_surface_present( struct client_surface *client, HDC hdc )
-{
-}
-
-static const struct client_surface_funcs nulldrv_surface_funcs =
-{
-    .destroy = nulldrv_surface_destroy,
-    .detach = nulldrv_surface_detach,
-    .update = nulldrv_surface_update,
-    .present = nulldrv_surface_present,
-};
-
-struct client_surface *nulldrv_client_surface_create( HWND hwnd )
-{
-    return client_surface_create( sizeof(struct client_surface), &nulldrv_surface_funcs, hwnd );
 }
 
 /* ml1920: same-task controller snapshots supplied by the app. */
@@ -2871,7 +3247,7 @@ static HWND ios_main_window( DWORD pid )
 {
     HWND *list, best = 0;
     LONGLONG best_area = 0;
-    UINT dpi = get_thread_dpi();
+    struct ratio dpi = get_thread_dpi();
     int i;
 
     if (!(list = list_window_children( 0 ))) return 0;
@@ -2884,7 +3260,7 @@ static HWND ios_main_window( DWORD pid )
         if (!get_window_thread( list[i], &wpid ) || wpid != pid) continue;
         style = get_window_long( list[i], GWL_STYLE );
         if ((style & (WS_POPUP | WS_CHILD)) == WS_CHILD) continue;
-        /* madeira-bcd: never a hidden window -- its keys would go nowhere, and
+        /* iOS-Madeira: never a hidden window -- its keys would go nowhere, and
          * a launcher that polls XInput with only hidden windows left (behind
          * the game it started) must not take the game's foreground. */
         if (!(style & WS_VISIBLE)) continue;
@@ -2897,8 +3273,8 @@ static HWND ios_main_window( DWORD pid )
     return best;
 }
 
-/* madeira-bcd: NOBODY IN FRONT (opt-in, MADEIRA_INPUT_FOREGROUND=1). Horizon
- * Zero Dawn on build 471 (2026-10-09 15:01) showed its window "DX12" through
+/* iOS-Madeira: NOBODY IN FRONT (opt-in, MADEIRA_INPUT_FOREGROUND=1). A D3D12
+ * title showed its window through
  * style changes and SetWindowPos with SWP_NOACTIVATE only, and it reads no
  * XInput (it uses Windows.Gaming.Input), so neither the show rule above nor
  * ios_foreground_check made it foreground: GetForegroundWindow() stayed NULL

@@ -172,8 +172,9 @@ public final class Steam {
         SteamLog.event("[akvavit-steam] cancelled and deleted app=\(appID)")
     }
 
-    /// Downloads a game (or brings it up to date), with the shared
-    /// redistributables it takes from Steam. Downloads runs it in its turn.
+    /// Downloads a game (or brings it up to date). Madeira's downloader also
+    /// fetches the shared redistributables it takes from Steam. Downloads runs
+    /// it in its turn.
     func download(_ appID: Int, report: @escaping @MainActor (GameDownload) -> Void) async throws {
         let library = SteamInstallPaths.libraryRelative
         try await session.ensureConnected()
@@ -185,20 +186,11 @@ public final class Steam {
         try FileManager.default.createDirectory(at: steamApps.appendingPathComponent("common"),
                                                 withIntermediateDirectories: true)
         SteamLog.event("[akvavit-steam] install app=\(appID)")
-        func progress(sharedFiles: Bool) -> (SteamDownloadProgress) -> Void {
-            { progress in
-                Task { @MainActor in
-                    var download = Self.download(progress)
-                    download.sharedFiles = sharedFiles
-                    report(download)
-                }
-            }
-        }
-        try await AkvavitSteamRedist.install(for: info, library: library, fetcher: fetcher,
-                                             downloader: downloader, progress: progress(sharedFiles: true))
         _ = try await downloader.install(info, steamApps: steamApps,
                                          ownedDepots: { [weak self] in try? await self?.fetcher.ownedDepotIDs() },
-                                         progress: progress(sharedFiles: false))
+                                         progress: { progress in
+                                             Task { @MainActor in report(Self.download(progress)) }
+                                         })
         installDirs[appID] = nil
         refreshInstalled()
         SteamLog.event("[akvavit-steam] installed app=\(appID)")

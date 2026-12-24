@@ -1,3 +1,5 @@
+/* Portions copyright 2026 thebcd69 (BCD): code taken from https://github.com/thebcd69/bcd-games
+ * under GPL-3.0-or-later and modified for Madeira in October and November 2026. See THIRD-PARTY-NOTICES.md. */
 /*
  * System parameters functions
  *
@@ -170,8 +172,9 @@ static INT64 last_query_display_time;
 static UINT64 monitor_update_serial;
 static pthread_mutex_t display_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static BOOL emulate_modeset;
+BOOL emulate_modeset = FALSE;
 BOOL decorated_mode = TRUE;
+BOOL use_egl = TRUE;
 UINT64 thunk_lock_callback = 0;
 
 #define VIRTUAL_HMONITOR ((HMONITOR)(UINT_PTR)(0x10000 + 1))
@@ -348,7 +351,8 @@ union sysparam_all_entry
     struct sysparam_pref_entry   pref;
 };
 
-static UINT system_dpi;
+static const struct ratio no_dpi;
+UINT system_dpi;
 static RECT work_area;
 static DWORD process_layout = ~0u;
 
@@ -358,9 +362,56 @@ static pthread_mutex_t display_dc_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t user_mutex;
 static unsigned int user_lock_thread, user_lock_rec;
 
+static UINT gcd( UINT a, UINT b )
+{
+    UINT r;
+
+    for (;;)
+    {
+        if (!a) return b;
+        if (!b) return a;
+        r = a % b;
+        a = b;
+        b = r;
+    }
+}
+
+static struct ratio make_ratio( UINT num, UINT den )
+{
+    UINT d = gcd( num, den );
+    struct ratio r = { num / d, den / d };
+    assert( num / d < 65536 );
+    assert( den / d < 65536 );
+    return r;
+}
+
+static struct ratio min_ratio( struct ratio x, struct ratio y )
+{
+    return x.num * y.den <= y.num * x.den ? x : y;
+}
+
+/* server_ios.c: a thread killed while it holds user_mutex, which all processes share, exits after
+ * releasing it, as it does for ntdll's own locks ([section-abort]). Exiting inside, it left the lock
+ * held and the next window call of every other program waited for good.
+ * env.MADEIRA_USER_LOCK_ABORT=0 = the old exit. */
+extern void ios_server_section_enter(void);
+extern void ios_server_section_leave(void);
+
+static int user_lock_section_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_USER_LOCK_ABORT" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
 void user_lock(void)
 {
     pthread_mutex_lock( &user_mutex );
+    if (user_lock_section_on()) ios_server_section_enter();
     if (!user_lock_rec++) user_lock_thread = GetCurrentThreadId();
 }
 
@@ -368,6 +419,7 @@ void user_unlock(void)
 {
     if (!--user_lock_rec) user_lock_thread = 0;
     pthread_mutex_unlock( &user_mutex );
+    if (user_lock_section_on()) ios_server_section_leave();
 }
 
 void user_check_not_lock(void)
@@ -388,7 +440,7 @@ static HANDLE get_display_device_init_mutex( void )
     HANDLE mutex;
 
     snprintf( buffer, ARRAY_SIZE(buffer), "\\Sessions\\%u\\BaseNamedObjects\\display_device_init",
-              NtCurrentTeb()->Peb->SessionId );
+              RtlGetCurrentPeb()->SessionId );
     name.MaximumLength = asciiz_to_unicode( bufferW, buffer );
     name.Length = name.MaximumLength - sizeof(WCHAR);
 
@@ -465,11 +517,11 @@ static void get_monitor_info_from_edid( struct edid_monitor_info *info, const un
     for (i = 0; i < 3; ++i)
     {
         d = w & 0x1f;
-        if (!d || d - 1 > 'Z' - 'A') return;
+        if (!d || d - 1 > 'Z' - 'A') goto skip_id;
         info->monitor_id_string[2 - i] = 'A' + d - 1;
         w >>= 5;
     }
-    if (w) return;
+    if (w) goto skip_id;
     w = edid[10] | (edid[11] << 8); /* Product code, little endian. */
     info->manufacturer = *(unsigned short *)(edid + 8);
     info->product_code = w;
@@ -477,6 +529,7 @@ static void get_monitor_info_from_edid( struct edid_monitor_info *info, const un
     info->flags = MONITOR_INFO_HAS_MONITOR_ID;
     TRACE( "Monitor id %s.\n", info->monitor_id_string );
 
+skip_id:
     for (i = 0; i < 4; ++i)
     {
         if (edid[54 + i * 18] || edid[54 + i * 18 + 1])
@@ -1172,7 +1225,8 @@ static const char* driver_vendor_to_version( UINT16 vendor )
     case 0x8086: /* Intel */    return "35.0.101.6314";
     case 0x1002: /* AMD */      return "35.0.21025.1024";
     /* iOS-Madeira: 581.57, the driver DXMT's NVAPI reports; 35.0.15.6094 reads
-     * as 560.94, older than what current titles require (GTA V Enhanced: 572.60). */
+     * as 560.94, older than the 572.x minimum current titles check for. The
+     * registry, D3DKMT and DXGI UMD versions all come from here. */
     case 0x10de: /* Nvidia */   return "32.0.15.8157";
     default:                    return "35.0.10.1000";
     }
@@ -1514,6 +1568,7 @@ const char *gpu_device_name( UINT16 vendor, UINT16 device, const char *default_n
     case MAKELONG(0x8086, 0x193d): return "Intel(R) Iris(TM) Pro Graphics P580";
     case MAKELONG(0x8086, 0x87c0): return "Intel(R) UHD Graphics 617";
     case MAKELONG(0x8086, 0x3ea0): return "Intel(R) UHD Graphics 620";
+    case MAKELONG(0x8086, 0x5917): return "Intel(R) UHD Graphics 620";
     case MAKELONG(0x8086, 0x591e): return "Intel(R) HD Graphics 615";
     case MAKELONG(0x8086, 0x5916): return "Intel(R) HD Graphics 620";
     case MAKELONG(0x8086, 0x5912): return "Intel(R) HD Graphics 630";
@@ -1680,6 +1735,12 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
     set_reg_value( hkey, memory_sizeW, REG_DWORD, &value, sizeof(value) );
 
     set_reg_ascii_value( hkey, "DriverVersion", driver_vendor_to_version( pci->vendor ) );
+    if (pci->vendor == 0x1002 /* AMD */)
+    {
+        set_reg_ascii_value( hkey, "RadeonSoftwareEdition", "AMD Software: Adrenalin Edition" );
+        /* some version in the future */
+        set_reg_ascii_value( hkey, "RadeonSoftwareVersion", "28.10.10" );
+    }
     NtClose( hkey );
 
 
@@ -1701,9 +1762,11 @@ static BOOL write_gpu_to_registry( const struct gpu *gpu, const struct pci_id *p
         if (pci->vendor && pci->device)
         {
             asciiz_to_unicode( bufferW, "DeviceId" );
-            set_reg_value( hkey, bufferW, REG_DWORD, &pci->device, sizeof(pci->device) );
+            value = pci->device;
+            set_reg_value( hkey, bufferW, REG_DWORD, &value, sizeof(value) );
             asciiz_to_unicode( bufferW, "VendorId" );
-            set_reg_value( hkey, bufferW, REG_DWORD, &pci->vendor, sizeof(pci->vendor) );
+            value = pci->vendor;
+            set_reg_value( hkey, bufferW, REG_DWORD, &value, sizeof(value) );
         }
         NtClose( hkey );
     }
@@ -2085,7 +2148,7 @@ static UINT add_screen_size( SIZE *sizes, UINT count, SIZE size )
     while (i < count && memcmp( sizes + i, &size, sizeof(size) )) i++;
     if (i < count) return 0;
 
-    TRACE( "adding size %s\n", wine_dbgstr_point((POINT *)&size) );
+    TRACE( "adding size %s\n", debugstr_size( &size ) );
     sizes[i] = size;
     return 1;
 }
@@ -2305,14 +2368,14 @@ static void free_gpu_infos( struct list *infos )
 
 static void release_display_manager_ctx( struct device_manager_ctx *ctx )
 {
+    if (!list_empty( &sources )) last_query_display_time = 0;
+    if (ctx->gpu_count) cleanup_devices();
+
     if (ctx->mutex)
     {
         release_display_device_init_mutex( ctx->mutex );
         ctx->mutex = 0;
     }
-
-    if (!list_empty( &sources )) last_query_display_time = 0;
-    if (ctx->gpu_count) cleanup_devices();
 
     free_gpu_infos( &ctx->vulkan_gpus );
     free_gpu_infos( &ctx->opengl_gpus );
@@ -2338,12 +2401,9 @@ static BOOL is_monitor_primary( struct monitor *monitor )
 }
 
 /* display_lock must be held */
-static void monitor_virt_to_raw_ratio( struct monitor *monitor, UINT *num, UINT *den )
+static void source_virt_to_raw_ratio( struct source *source, UINT *num, UINT *den )
 {
-    struct source *source = monitor->source;
-
     *num = *den = 1;
-    if (!source) return;
 
     if (source->physical.dmPelsWidth * source->current.dmPelsHeight <=
         source->physical.dmPelsHeight * source->current.dmPelsWidth)
@@ -2359,48 +2419,52 @@ static void monitor_virt_to_raw_ratio( struct monitor *monitor, UINT *num, UINT 
 }
 
 /* display_lock must be held */
-static UINT monitor_get_dpi( struct monitor *monitor, MONITOR_DPI_TYPE type, UINT *dpi_x, UINT *dpi_y )
+static struct ratio monitor_get_dpi( struct monitor *monitor, MONITOR_DPI_TYPE type, struct ratio *dpi_x, struct ratio *dpi_y )
 {
+    struct ratio scale_x = {1, 1}, scale_y = {1, 1};
     struct source *source = monitor->source;
-    float scale_x = 1.0, scale_y = 1.0;
     UINT dpi;
 
     if (!source || !(dpi = source->dpi)) dpi = system_dpi;
-    if (source && type != MDT_EFFECTIVE_DPI)
+    if (source && type != MDT_EFFECTIVE_DPI && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
-        scale_x = source->physical.dmPelsWidth / (float)source->current.dmPelsWidth;
-        scale_y = source->physical.dmPelsHeight / (float)source->current.dmPelsHeight;
+        scale_x.num = source->physical.dmPelsWidth;
+        scale_x.den = source->current.dmPelsWidth;
+        scale_y.num = source->physical.dmPelsHeight;
+        scale_y.den = source->current.dmPelsHeight;
     }
 
-    *dpi_x = round( dpi * scale_x );
-    *dpi_y = round( dpi * scale_y );
-    return min( *dpi_x, *dpi_y );
+    *dpi_x = make_ratio( dpi * scale_x.num, scale_x.den );
+    *dpi_y = make_ratio( dpi * scale_y.num, scale_y.den );
+    return min_ratio( *dpi_x, *dpi_y );
 }
 
 /* display_lock must be held */
-static RECT map_monitor_rect( struct monitor *monitor, RECT rect, UINT dpi_from, MONITOR_DPI_TYPE type_from,
-                              UINT dpi_to, MONITOR_DPI_TYPE type_to )
+static RECT map_monitor_rect( struct monitor *monitor, RECT rect, struct ratio dpi_from, MONITOR_DPI_TYPE type_from,
+                              struct ratio dpi_to, MONITOR_DPI_TYPE type_to )
 {
-    UINT x, y;
+    struct source *source;
+    struct ratio x, y;
 
     assert( type_from != type_to );
 
-    if (monitor->source)
+    if ((source = monitor->source) && (source->state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
     {
         double points[4] = {rect.left, rect.top, rect.right, rect.bottom}, from[2], to[2];
         DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)}, physical_mode;
-        UINT num, den, dpi;
+        struct ratio dpi;
+        UINT num, den;
 
-        source_get_current_settings( monitor->source, &current_mode );
-        physical_mode = monitor->source->physical;
+        source_get_current_settings( source, &current_mode );
+        physical_mode = source->physical;
 
         dpi = monitor_get_dpi( monitor, MDT_DEFAULT, &x, &y );
-        if (!dpi_from) dpi_from = dpi;
-        if (!dpi_to) dpi_to = dpi;
+        if (!dpi_from.num) dpi_from = dpi;
+        if (!dpi_to.num) dpi_to = dpi;
 
         if (type_from == MDT_RAW_DPI)
         {
-            monitor_virt_to_raw_ratio( monitor, &den, &num );
+            source_virt_to_raw_ratio( source, &den, &num );
             from[0] = physical_mode.dmPosition.x + physical_mode.dmPelsWidth / 2.0;
             from[1] = physical_mode.dmPosition.y + physical_mode.dmPelsHeight / 2.0;
             to[0] = current_mode.dmPosition.x + current_mode.dmPelsWidth / 2.0;
@@ -2408,7 +2472,7 @@ static RECT map_monitor_rect( struct monitor *monitor, RECT rect, UINT dpi_from,
         }
         else
         {
-            monitor_virt_to_raw_ratio( monitor, &num, &den );
+            source_virt_to_raw_ratio( source, &num, &den );
             from[0] = current_mode.dmPosition.x + current_mode.dmPelsWidth / 2.0;
             from[1] = current_mode.dmPosition.y + current_mode.dmPelsHeight / 2.0;
             to[0] = physical_mode.dmPosition.x + physical_mode.dmPelsWidth / 2.0;
@@ -2417,11 +2481,11 @@ static RECT map_monitor_rect( struct monitor *monitor, RECT rect, UINT dpi_from,
 
         for (int i = 0; i < ARRAY_SIZE(points); i++)
         {
-            points[i] *= (double)dpi / dpi_from;
+            points[i] *= (double)dpi.num * dpi_from.den / (dpi_from.num * dpi.den);
             points[i] -= from[i & 1];
             points[i] *= (double)num / den;
             points[i] += to[i & 1];
-            points[i] *= (double)dpi_to / dpi;
+            points[i] *= (double)dpi_to.num * dpi.den / (dpi.num * dpi_to.den);
             points[i] = roundf( points[i] );
             points[i] = min( INT_MAX, max( INT_MIN, (INT64)points[i] ));
         }
@@ -2430,18 +2494,18 @@ static RECT map_monitor_rect( struct monitor *monitor, RECT rect, UINT dpi_from,
         return rect;
     }
 
-    if (!dpi_from) dpi_from = monitor_get_dpi( monitor, type_from, &x, &y );
-    if (!dpi_to) dpi_to = monitor_get_dpi( monitor, type_to, &x, &y );
+    if (!dpi_from.num) dpi_from = monitor_get_dpi( monitor, type_from, &x, &y );
+    if (!dpi_to.num) dpi_to = monitor_get_dpi( monitor, type_to, &x, &y );
     return map_dpi_rect( rect, dpi_from, dpi_to );
 }
 
 /* display_lock must be held */
-static RECT monitor_get_rect( struct monitor *monitor, UINT dpi, MONITOR_DPI_TYPE type )
+static RECT monitor_get_rect( struct monitor *monitor, struct ratio dpi, MONITOR_DPI_TYPE type )
 {
     DEVMODEW current_mode = {.dmSize = sizeof(DEVMODEW)};
     RECT rect = {0, 0, 1024, 768};
+    struct ratio dpi_from, x, y;
     struct source *source;
-    UINT dpi_from, x, y;
     DEVMODEW *mode;
 
 #ifdef WINE_IOS
@@ -2469,11 +2533,51 @@ static RECT monitor_get_rect( struct monitor *monitor, UINT dpi, MONITOR_DPI_TYP
     return map_dpi_rect( rect, dpi_from, dpi );
 }
 
+#ifdef WINE_IOS
+/* iOS-Madeira: the virtual monitor's Win32 names.
+ *
+ * This port reports one adapter, "\\.\DISPLAY1" (NtUserEnumDisplayDevices'
+ * synthesized branch; DXGI_OUTPUT_DESC::DeviceName says the same), and one
+ * monitor under it, the virtual monitor, which has no source. Upstream's code
+ * gives a sourceless monitor the GDI name "WinDisc" -- Windows' name for a
+ * DISCONNECTED display -- and leaves the monitor's DeviceID and DeviceKey
+ * empty, so a program that walks adapter -> monitor -> device interface
+ * (EnumDisplayDevices(L"\\.\DISPLAY1", 0, EDD_GET_DEVICE_INTERFACE_NAME)) or
+ * matches GetMonitorInfo's szDevice against the DXGI output / NVAPI display
+ * name finds no monitor on the GPU and reports no graphics card.
+ * MADEIRA_VMON_IDS=0 restores upstream's answers. */
+static int ios_vmon_ids_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_VMON_IDS" );
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* The monitor's DeviceID: its device interface path with
+ * EDD_GET_DEVICE_INTERFACE_NAME, its device instance id without. */
+static void ios_vmon_device_id( DWORD flags, char *buffer, size_t size )
+{
+    if (flags & EDD_GET_DEVICE_INTERFACE_NAME)
+        snprintf( buffer, size, "\\\\?\\DISPLAY#Default_Monitor#4&madeira&0&UID0#%s", guid_devinterface_monitorA );
+    else
+        snprintf( buffer, size, "MONITOR\\Default_Monitor\\%s\\0000", guid_devclass_monitorA );
+}
+
+static void ios_vmon_device_key( char *buffer, size_t size )
+{
+    snprintf( buffer, size, "%s\\Class\\%s\\0000", control_keyA, guid_devclass_monitorA );
+}
+#endif
+
 /* display_lock must be held */
-static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT dpi )
+static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, struct ratio dpi )
 {
     info->rcMonitor = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
-    info->rcWork = map_monitor_rect( monitor, monitor->rc_work, 0, MDT_RAW_DPI, dpi, MDT_DEFAULT );
+    info->rcWork = map_monitor_rect( monitor, monitor->rc_work, no_dpi, MDT_RAW_DPI, dpi, MDT_DEFAULT );
     intersect_rect( &info->rcWork, &info->rcWork, &info->rcMonitor );
     info->dwFlags = is_monitor_primary( monitor ) ? MONITORINFOF_PRIMARY : 0;
 
@@ -2484,11 +2588,22 @@ static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT d
 #ifdef WINE_IOS
         /* iOS-Madeira: the virtual monitor is the one EnumDisplayDevices and
          * DXGI call "\\.\DISPLAY1"; "WinDisc" is Windows' name for a
-         * disconnected display, so a program matching the two found none. */
-        else if (monitor == &virtual_monitor) strcpy( buffer, "\\\\.\\DISPLAY1" );
+         * disconnected display, so a program matching the two found none.
+         * MADEIRA_VMON_IDS=0 restores "WinDisc" (ios_vmon_ids_enabled). */
+        else if (monitor == &virtual_monitor && ios_vmon_ids_enabled()) strcpy( buffer, "\\\\.\\DISPLAY1" );
 #endif
         else strcpy( buffer, "WinDisc" );
         asciiz_to_unicode( ((MONITORINFOEXW *)info)->szDevice, buffer );
+#ifdef WINE_IOS
+        {
+            static int logged;
+            if (logged++ < 4)
+                dprintf( 2, "[vmon] GetMonitorInfo(EX) monitor=%p szDevice=%s rc={%d,%d,%d,%d} flags=%#x "
+                         "(MADEIRA_VMON_IDS=0 restores \"WinDisc\")\n", monitor->handle, buffer,
+                         (int)info->rcMonitor.left, (int)info->rcMonitor.top, (int)info->rcMonitor.right,
+                         (int)info->rcMonitor.bottom, (unsigned)info->dwFlags );
+        }
+#endif
     }
 }
 
@@ -2497,19 +2612,24 @@ static void set_winstation_monitors( BOOL increment )
 {
     struct monitor_info *infos, *info;
     struct monitor *monitor;
-    UINT count, x, y;
+    struct ratio x, y;
+    UINT count;
 
     if (!(count = list_count( &monitors ))) return;
     if (!(info = infos = calloc( count, sizeof(*infos) ))) return;
 
+    TRACE( "increment %u\n", increment );
     LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
     {
         if (is_monitor_primary( monitor )) info->flags |= MONITOR_FLAG_PRIMARY;
         if (!is_monitor_active( monitor )) info->flags |= MONITOR_FLAG_INACTIVE;
         if (monitor->is_clone) info->flags |= MONITOR_FLAG_CLONE;
         info->dpi = monitor_get_dpi( monitor, MDT_EFFECTIVE_DPI, &x, &y );
-        info->virt = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_EFFECTIVE_DPI ) );
-        info->raw = wine_server_rectangle( monitor_get_rect( monitor, 0, MDT_RAW_DPI ) );
+        info->raw_dpi = monitor_get_dpi( monitor, MDT_RAW_DPI, &x, &y );
+        info->virt = wine_server_rectangle( monitor_get_rect( monitor, no_dpi, MDT_EFFECTIVE_DPI ) );
+        info->raw = wine_server_rectangle( monitor_get_rect( monitor, no_dpi, MDT_RAW_DPI ) );
+        TRACE( "  flags %#x virt %s dpi %s raw %s raw_dpi %s\n", info->flags, wine_dbgstr_rect( (RECT *)&info->virt ),
+               debugstr_ratio( info->dpi ), wine_dbgstr_rect( (RECT *)&info->raw ), debugstr_ratio( info->raw_dpi ) );
         info++;
     }
 
@@ -2911,32 +3031,76 @@ void reset_monitor_update_serial(void)
  * follows DXGI's: Apple 106B:0001, or NVIDIA when DXMT reports NVIDIA
  * (DXMT_ENABLE_NVEXT=1; the app then also sets dxgi.customDeviceId=2544, a
  * GeForce RTX 3060, so DXGI, EnumDisplayDevices, SetupAPI and NVAPI name the
- * same GPU). */
+ * same GPU). A game's "Graphics card the game sees" (app/Madeira/GPUCards.swift)
+ * wins over both: MADEIRA_GPU_VENDOR and MADEIRA_GPU_DEVICE (hex) and
+ * MADEIRA_GPU_NAME, the card the app also gives DXMT's DXGI and Direct3D 9. */
 static const char ios_video_guidA[] = "{8C0C2A5B-0E7E-4B0E-9E3F-1D0A6B5C4D21}";
+
+/* Every identity a launch may register: Madeira's own, "Report an NVIDIA GPU"'s
+ * and each GPUCards.swift card (tests/host/check-gpu-card.py keeps them in step). */
+static const struct { UINT16 vendor, device; } ios_known_gpus[] =
+{
+    { 0x106b, 0x0001 },   /* Apple, the default */
+    { 0x10de, 0x2544 },   /* GeForce RTX 3060 */
+    { 0x10de, 0x1c03 },   /* GeForce GTX 1060 6GB */
+    { 0x10de, 0x0292 },   /* GeForce 7900 GS */
+    { 0x1002, 0x73df },   /* Radeon RX 6700 XT */
+    { 0x1002, 0x67df },   /* Radeon RX 580 */
+    { 0x8086, 0x3e92 },   /* UHD Graphics 630 */
+};
+
+static BOOL ios_chosen_gpu_ids( UINT16 *vendor, UINT16 *device )
+{
+    const char *v = getenv( "MADEIRA_GPU_VENDOR" ), *d = getenv( "MADEIRA_GPU_DEVICE" );
+    unsigned long vendor_id, device_id;
+    char *end;
+
+    if (!v || !*v || !d || !*d) return FALSE;
+    vendor_id = strtoul( v, &end, 16 );
+    if (*end || !vendor_id || vendor_id > 0xffff) return FALSE;
+    device_id = strtoul( d, &end, 16 );
+    if (*end || device_id > 0xffff) return FALSE;
+    *vendor = vendor_id;
+    *device = device_id;
+    return TRUE;
+}
 
 static void ios_virtual_gpu_ids( UINT16 *vendor, UINT16 *device )
 {
     const char *nv = getenv( "DXMT_ENABLE_NVEXT" );
+    if (ios_chosen_gpu_ids( vendor, device )) return;
     if (nv && nv[0] == '1') { *vendor = 0x10de; *device = 0x2544; }
     else { *vendor = 0x106b; *device = 0x0001; }
 }
 
-/* Every game shares one prefix and the registry is saved, so a launch with the
- * other identity left its adapter behind: two display devices under Enum\PCI,
+/* The adapter's name: the chosen card's, else the PCI table's. */
+static const char *ios_virtual_gpu_name( UINT16 vendor, UINT16 device )
+{
+    UINT16 chosen_vendor, chosen_device;
+    const char *name = getenv( "MADEIRA_GPU_NAME" );
+
+    if (name && *name && ios_chosen_gpu_ids( &chosen_vendor, &chosen_device ) &&
+        chosen_vendor == vendor && chosen_device == device)
+        return name;
+    return gpu_device_name( vendor, device, "Madeira Display" );
+}
+
+/* Every game shares one prefix and the registry is saved, so a launch with
+ * another identity left its adapter behind: two display devices under Enum\PCI,
  * both pointing at Class\{display}\0000, and the stale one may sort first.
- * Remove the identity this launch does not report. */
+ * Remove the identities this launch does not report. */
 static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
 {
     static const char *classes[] = { guid_devinterface_display_adapterA, guid_display_device_arrivalA };
     char dev[64], buffer[MAX_PATH];
     WCHAR nameW[MAX_PATH];
-    unsigned int i;
+    unsigned int i, removed = 0;
     HKEY hkey;
 
     snprintf( dev, sizeof(dev), "VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", vendor, device );
     if ((hkey = reg_open_ascii_key( enum_key, "PCI" )))
     {
-        reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, dev ) - sizeof(WCHAR) );
+        if (reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, dev ) - sizeof(WCHAR) )) removed++;
         NtClose( hkey );
     }
     for (i = 0; i < ARRAY_SIZE(classes); i++)
@@ -2944,9 +3108,12 @@ static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
         snprintf( buffer, sizeof(buffer), "DeviceClasses\\%s", classes[i] );
         if (!(hkey = reg_open_ascii_key( control_key, buffer ))) continue;
         snprintf( buffer, sizeof(buffer), "##?#PCI#%s#%08X#%s", dev, 0, classes[i] );
-        reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, buffer ) - sizeof(WCHAR) );
+        if (reg_delete_tree( hkey, nameW, asciiz_to_unicode( nameW, buffer ) - sizeof(WCHAR) )) removed++;
         NtClose( hkey );
     }
+    if (removed)
+        dprintf( 2, "[vgpu] removed the stale %04x:%04x adapter (%u keys) a launch with the other GPU identity left\n",
+                 vendor, device, removed );
 }
 
 /* This port never enumerates display devices (the service-process branch of
@@ -2954,8 +3121,8 @@ static void ios_forget_virtual_gpu( UINT16 vendor, UINT16 device )
  * entry for SetupAPI, no Class\{display}\0000 with a DriverVersion, no
  * DirectX\{guid} key, and the DeviceKey EnumDisplayDevices hands out named a
  * key that did not exist. Engines that read the driver version from there
- * (Ghost of Tsushima: "Failed to get GPU Driver Info", then "No installed
- * graphics card") found nothing. Write one adapter with write_gpu_to_registry,
+ * ("Failed to get GPU Driver Info", then "No installed graphics card")
+ * found nothing. Write one adapter with write_gpu_to_registry,
  * once per process, without adding it to `gpus`: the display topology stays
  * the virtual monitor's. */
 static void ios_register_virtual_gpu(void)
@@ -2968,6 +3135,7 @@ static void ios_register_virtual_gpu(void)
     WCHAR bufferW[128];
     DWORD len;
     HKEY hkey;
+    unsigned int i;
     int kmt;
 
     if (done) return;
@@ -2977,9 +3145,10 @@ static void ios_register_virtual_gpu(void)
     if (!enum_key || !control_key) return;
 
     ios_virtual_gpu_ids( &pci.vendor, &pci.device );
-    if (pci.vendor == 0x10de) ios_forget_virtual_gpu( 0x106b, 0x0001 );
-    else ios_forget_virtual_gpu( 0x10de, 0x2544 );
-    name = gpu_device_name( pci.vendor, pci.device, "Madeira Display" );
+    for (i = 0; i < ARRAY_SIZE(ios_known_gpus); i++)
+        if (ios_known_gpus[i].vendor != pci.vendor || ios_known_gpus[i].device != pci.device)
+            ios_forget_virtual_gpu( ios_known_gpus[i].vendor, ios_known_gpus[i].device );
+    name = ios_virtual_gpu_name( pci.vendor, pci.device );
     RtlUTF8ToUnicodeN( gpu.name, sizeof(gpu.name) - sizeof(WCHAR), &len, name, strlen( name ) );
     gpu.refcount = 1;
     gpu.index = 0;
@@ -3025,7 +3194,8 @@ static void ios_register_virtual_gpu(void)
         NtClose( hkey );
     }
     dprintf( 2, "[vgpu] registered %s (%04x:%04x) driver %s%s\n", gpu.path, pci.vendor, pci.device,
-             driver_vendor_to_version( pci.vendor ), kmt ? " (MADEIRA_KMT_ADAPTER: the D3DKMT adapter's LUID)" : "" );
+             driver_vendor_to_version( pci.vendor ),
+             kmt ? " (MADEIRA_KMT_ADAPTER: the D3DKMT adapter's LUID and dedicated size)" : "" );
 }
 
 /* What the D3DKMT adapter (d3dkmt_ios.c, MADEIRA_KMT_ADAPTER=1) reports: the
@@ -3038,7 +3208,7 @@ void madeira_kmt_identity( struct madeira_kmt_identity *id )
     ios_virtual_gpu_ids( &pci.vendor, &pci.device );
     id->vendor = pci.vendor;
     id->device = pci.device;
-    snprintf( id->name, sizeof(id->name), "%s", gpu_device_name( pci.vendor, pci.device, "Madeira Display" ) );
+    snprintf( id->name, sizeof(id->name), "%s", ios_virtual_gpu_name( pci.vendor, pci.device ) );
     snprintf( id->driver_version, sizeof(id->driver_version), "%s", driver_vendor_to_version( pci.vendor ) );
     snprintf( id->path, sizeof(id->path), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00\\%08X",
               pci.vendor, pci.device, 0 );
@@ -3124,6 +3294,81 @@ BOOL update_display_cache( BOOL force )
     return TRUE;
 }
 
+#define GAMMA_RAMP_SIZE 256
+
+static WORD gamma_ramp_i[GAMMA_RAMP_SIZE * 3];
+static float gamma_ramp[GAMMA_RAMP_SIZE * 4];
+static LONG gamma_serial;
+
+BOOL use_default_gamma_ramp(void)
+{
+    BOOL ret;
+    pthread_mutex_lock( &display_lock );
+    ret = !gamma_serial;
+    pthread_mutex_unlock( &display_lock );
+    return ret;
+}
+
+BOOL get_float_gamma_ramp( float *data, LONG *serial )
+{
+    BOOL ret;
+
+    pthread_mutex_lock( &display_lock );
+    memcpy( data, gamma_ramp, sizeof(gamma_ramp) );
+    ret = *serial != gamma_serial;
+    *serial = gamma_serial;
+    pthread_mutex_unlock( &display_lock );
+
+    return ret;
+}
+
+BOOL get_global_gamma_ramp( void *data )
+{
+    pthread_mutex_lock( &display_lock );
+    memcpy( data, gamma_ramp_i, sizeof(gamma_ramp_i) );
+    pthread_mutex_unlock( &display_lock );
+    return TRUE;
+}
+
+BOOL set_global_gamma_ramp( void *data )
+{
+    const WORD *ramp = data;
+    int i;
+
+    pthread_mutex_lock( &display_lock );
+
+    if (!memcmp( gamma_ramp_i, ramp, sizeof(gamma_ramp_i) )) goto done;
+    for (i = 0; i < GAMMA_RAMP_SIZE; ++i)
+    {
+        gamma_ramp[i * 4] = ramp[i] / 65535.f;
+        gamma_ramp[i * 4 + 1] = ramp[i + GAMMA_RAMP_SIZE] / 65535.f;
+        gamma_ramp[i * 4 + 2] = ramp[i + 2 * GAMMA_RAMP_SIZE] / 65535.f;
+    }
+    memcpy( gamma_ramp_i, ramp, sizeof(gamma_ramp_i) );
+    if (!++gamma_serial) gamma_serial = 1;
+    TRACE( "new gamma serial: %u\n", gamma_serial );
+
+done:
+    pthread_mutex_unlock( &display_lock );
+    return TRUE;
+}
+
+static void init_default_gamma_ramp(void)
+{
+    unsigned int i;
+
+    for (i = 0; i < GAMMA_RAMP_SIZE; ++i)
+    {
+        int default_value = i * 65535 / (GAMMA_RAMP_SIZE - 1);
+        gamma_ramp_i[i] = default_value;
+        gamma_ramp_i[i + GAMMA_RAMP_SIZE] = default_value;
+        gamma_ramp_i[i + 2 * GAMMA_RAMP_SIZE] = default_value;
+        gamma_ramp[i * 4] = gamma_ramp_i[i] / 65535.f;
+        gamma_ramp[i * 4 + 1] = gamma_ramp_i[i + GAMMA_RAMP_SIZE] / 65535.f;
+        gamma_ramp[i * 4 + 2] = gamma_ramp_i[i + 2 * GAMMA_RAMP_SIZE] / 65535.f;
+    }
+}
+
 static HDC get_display_dc(void)
 {
     pthread_mutex_lock( &display_dc_lock );
@@ -3149,7 +3394,7 @@ HBITMAP get_display_bitmap(void)
     RECT virtual_rect;
     HBITMAP ret;
 
-    virtual_rect = get_virtual_screen_rect( 0, MDT_DEFAULT );
+    virtual_rect = get_virtual_screen_rect( no_dpi, MDT_DEFAULT );
     pthread_mutex_lock( &display_dc_lock );
     if (!EqualRect( &old_virtual_rect, &virtual_rect ))
     {
@@ -3169,7 +3414,7 @@ static void release_display_dc( HDC hdc )
 }
 
 /* display_lock must be held, keep in sync with server/window.c */
-static struct monitor *get_monitor_from_rect( RECT rect, UINT flags, UINT dpi, MONITOR_DPI_TYPE type )
+static struct monitor *get_monitor_from_rect( RECT rect, UINT flags, struct ratio dpi, MONITOR_DPI_TYPE type )
 {
     struct monitor *monitor, *primary = NULL, *nearest = NULL, *found = NULL;
     UINT max_area = 0, min_distance = -1;
@@ -3244,7 +3489,7 @@ static struct monitor *get_monitor_from_handle( HMONITOR handle )
 }
 
 /* display_lock must be held */
-static RECT monitors_get_union_rect( UINT dpi, MONITOR_DPI_TYPE type )
+static RECT monitors_get_union_rect( struct ratio dpi, MONITOR_DPI_TYPE type )
 {
     struct monitor *monitor;
     RECT rect = {0};
@@ -3261,35 +3506,35 @@ static RECT monitors_get_union_rect( UINT dpi, MONITOR_DPI_TYPE type )
 }
 
 /* map a monitor rect from MDT_RAW_DPI to MDT_DEFAULT coordinates */
-RECT map_rect_raw_to_virt( RECT rect, UINT dpi_to )
+RECT map_rect_raw_to_virt( RECT rect, struct ratio dpi_to )
 {
     RECT pos = {rect.left, rect.top, rect.left, rect.top};
     struct monitor *monitor;
 
     if (!lock_display_devices( FALSE )) return rect;
-    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, 0, MDT_RAW_DPI )))
-        rect = map_monitor_rect( monitor, rect, 0, MDT_RAW_DPI, dpi_to, MDT_DEFAULT );
+    if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, no_dpi, MDT_RAW_DPI )))
+        rect = map_monitor_rect( monitor, rect, no_dpi, MDT_RAW_DPI, dpi_to, MDT_DEFAULT );
     unlock_display_devices();
 
     return rect;
 }
 
 /* map a monitor rect from MDT_DEFAULT to MDT_RAW_DPI coordinates */
-RECT map_rect_virt_to_raw( RECT rect, UINT dpi_from )
+RECT map_rect_virt_to_raw( RECT rect, struct ratio dpi_from )
 {
     RECT pos = {rect.left, rect.top, rect.left, rect.top};
     struct monitor *monitor;
 
     if (!lock_display_devices( FALSE )) return rect;
     if ((monitor = get_monitor_from_rect( pos, MONITOR_DEFAULTTONEAREST, dpi_from, MDT_DEFAULT )))
-        rect = map_monitor_rect( monitor, rect, dpi_from, MDT_DEFAULT, 0, MDT_RAW_DPI );
+        rect = map_monitor_rect( monitor, rect, dpi_from, MDT_DEFAULT, no_dpi, MDT_RAW_DPI );
     unlock_display_devices();
 
     return rect;
 }
 
 /* map (absolute) window rects from MDT_DEFAULT to MDT_RAW_DPI coordinates */
-struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UINT dpi_from )
+struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, struct ratio dpi_from )
 {
     RECT rect, monitor_rect, virt_visible_rect = rects.visible;
     struct monitor *monitor;
@@ -3298,9 +3543,9 @@ struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UIN
     if (!lock_display_devices( FALSE )) return rects;
     if ((monitor = get_monitor_from_rect( rects.window, MONITOR_DEFAULTTONEAREST, dpi_from, MDT_DEFAULT )))
     {
-        rects.visible = map_monitor_rect( monitor, rects.visible, dpi_from, MDT_DEFAULT, 0, MDT_RAW_DPI );
-        rects.window = map_monitor_rect( monitor, rects.window, dpi_from, MDT_DEFAULT, 0, MDT_RAW_DPI );
-        rects.client = map_monitor_rect( monitor, rects.client, dpi_from, MDT_DEFAULT, 0, MDT_RAW_DPI );
+        rects.visible = map_monitor_rect( monitor, rects.visible, dpi_from, MDT_DEFAULT, no_dpi, MDT_RAW_DPI );
+        rects.window = map_monitor_rect( monitor, rects.window, dpi_from, MDT_DEFAULT, no_dpi, MDT_RAW_DPI );
+        rects.client = map_monitor_rect( monitor, rects.client, dpi_from, MDT_DEFAULT, no_dpi, MDT_RAW_DPI );
     }
     /* if the visible rect is fullscreen, make it cover the full raw monitor, regardless of aspect ratio */
     LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
@@ -3311,7 +3556,7 @@ struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UIN
         is_fullscreen = intersect_rect( &rect, &monitor_rect, &virt_visible_rect ) && EqualRect( &rect, &monitor_rect );
         if (is_fullscreen)
         {
-            rect = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
+            rect = monitor_get_rect( monitor, no_dpi, MDT_RAW_DPI );
             union_rect( &rects.visible, &rects.visible, &rect );
         }
     }
@@ -3320,52 +3565,16 @@ struct window_rects map_window_rects_virt_to_raw( struct window_rects rects, UIN
     return rects;
 }
 
-static UINT get_monitor_dpi( HMONITOR handle, UINT type, UINT *x, UINT *y )
+static struct ratio get_monitor_dpi( HMONITOR handle, UINT type, struct ratio *x, struct ratio *y )
 {
+    struct ratio dpi = {system_dpi, 1};
     struct monitor *monitor;
-    UINT dpi = system_dpi;
 
-    if (!lock_display_devices( FALSE )) return 0;
+    if (!lock_display_devices( FALSE )) return no_dpi;
     if ((monitor = get_monitor_from_handle( handle ))) dpi = monitor_get_dpi( monitor, type, x, y );
     unlock_display_devices();
 
     return dpi;
-}
-
-/**********************************************************************
- *              get_win_monitor_dpi
- */
-UINT get_win_monitor_dpi( HWND hwnd, UINT *raw_dpi )
-{
-    UINT dpi = NTUSER_DPI_CONTEXT_GET_DPI( get_window_dpi_awareness_context( hwnd ) );
-    HWND parent = get_parent( hwnd );
-    RECT rect = {0};
-    WND *win;
-
-    if (!(win = get_win_ptr( hwnd )))
-    {
-        RtlSetLastWin32Error( ERROR_INVALID_WINDOW_HANDLE );
-        return 0;
-    }
-
-    if (win == WND_DESKTOP) return monitor_dpi_from_rect( rect, get_thread_dpi(), raw_dpi );
-    if (win == WND_OTHER_PROCESS)
-    {
-        if (!get_window_rect( hwnd, &rect, dpi )) return 0;
-    }
-    /* avoid recursive calls from get_window_rects for the process windows */
-    else if ((parent = win->parent) && parent != get_desktop_window())
-    {
-        release_win_ptr( win );
-        return get_win_monitor_dpi( parent, raw_dpi );
-    }
-    else
-    {
-        rect = is_iconic( hwnd ) ? win->normal_rect : win->rects.window;
-        release_win_ptr( win );
-    }
-
-    return monitor_dpi_from_rect( rect, dpi, raw_dpi );
 }
 
 /* keep in sync with user32 */
@@ -3399,10 +3608,11 @@ static BOOL is_valid_dpi_awareness_context( UINT context, UINT dpi )
 
 UINT get_thread_dpi_awareness_context(void)
 {
-    struct ntuser_thread_info *info = NtUserGetThreadInfo();
+    struct user_thread_info *info = get_user_thread_info();
     UINT context;
 
-    if (!(context = info->dpi_context)) context = ReadNoFence( &dpi_context );
+    if (!info->client_info || !(context = info->client_info->dpi_context))
+        context = ReadNoFence( &dpi_context );
     return context ? context : NTUSER_DPI_UNAWARE;
 }
 
@@ -3414,14 +3624,18 @@ DWORD get_process_layout(void)
 /**********************************************************************
  *              get_thread_dpi
  */
-UINT get_thread_dpi(void)
+struct ratio get_thread_dpi(void)
 {
+    struct ratio dpi = {1, 1};
+
     switch (NTUSER_DPI_CONTEXT_GET_AWARENESS( get_thread_dpi_awareness_context() ))
     {
-    case DPI_AWARENESS_UNAWARE:      return USER_DEFAULT_SCREEN_DPI;
-    case DPI_AWARENESS_SYSTEM_AWARE: return system_dpi;
-    default:                         return 0;  /* no scaling */
+    case DPI_AWARENESS_UNAWARE:      dpi.num = USER_DEFAULT_SCREEN_DPI; break;
+    case DPI_AWARENESS_SYSTEM_AWARE: dpi.num = system_dpi; break;
+    default: return no_dpi; /* no scaling */
     }
+
+    return dpi;
 }
 
 /* see GetDpiForSystem */
@@ -3435,7 +3649,7 @@ UINT get_system_dpi(void)
 /* keep in sync with user32 */
 UINT set_thread_dpi_awareness_context( UINT context )
 {
-    struct ntuser_thread_info *info = NtUserGetThreadInfo();
+    struct user_thread_info *info = get_user_thread_info();
     UINT prev;
 
     if (!is_valid_dpi_awareness_context( context, system_dpi ))
@@ -3444,24 +3658,32 @@ UINT set_thread_dpi_awareness_context( UINT context )
         return 0;
     }
 
-    if (!(prev = info->dpi_context)) prev = NtUserGetProcessDpiAwarenessContext( GetCurrentProcess() ) | NTUSER_DPI_CONTEXT_FLAG_PROCESS;
-    if (NTUSER_DPI_CONTEXT_GET_FLAGS( context ) & NTUSER_DPI_CONTEXT_FLAG_PROCESS) info->dpi_context = 0;
-    else info->dpi_context = context;
+    if (!info->client_info) return 0;
+    if (!(prev = info->client_info->dpi_context))
+        prev = NtUserGetProcessDpiAwarenessContext( GetCurrentProcess() ) | NTUSER_DPI_CONTEXT_FLAG_PROCESS;
+    if (NTUSER_DPI_CONTEXT_GET_FLAGS( context ) & NTUSER_DPI_CONTEXT_FLAG_PROCESS) info->client_info->dpi_context = 0;
+    else info->client_info->dpi_context = context;
 
     return prev;
+}
+
+static BOOL needs_dpi_mapping( struct ratio dpi_from, struct ratio dpi_to )
+{
+    return dpi_from.num && dpi_to.num && memcmp( &dpi_from, &dpi_to, sizeof(struct ratio) );
 }
 
 /**********************************************************************
  *              map_dpi_rect
  */
-RECT map_dpi_rect( RECT rect, UINT dpi_from, UINT dpi_to )
+RECT map_dpi_rect( RECT rect, struct ratio dpi_from, struct ratio dpi_to )
 {
-    if (dpi_from && dpi_to && dpi_from != dpi_to)
+    if (needs_dpi_mapping( dpi_from, dpi_to ))
     {
-        rect.left   = muldiv( rect.left, dpi_to, dpi_from );
-        rect.top    = muldiv( rect.top, dpi_to, dpi_from );
-        rect.right  = muldiv( rect.right, dpi_to, dpi_from );
-        rect.bottom = muldiv( rect.bottom, dpi_to, dpi_from );
+        unsigned int num = dpi_to.num * dpi_from.den, den = dpi_from.num * dpi_to.den;
+        rect.left   = muldiv( rect.left, num, den );
+        rect.top    = muldiv( rect.top, num, den );
+        rect.right  = muldiv( rect.right, num, den );
+        rect.bottom = muldiv( rect.bottom, num, den );
     }
     return rect;
 }
@@ -3469,7 +3691,7 @@ RECT map_dpi_rect( RECT rect, UINT dpi_from, UINT dpi_to )
 /**********************************************************************
  *              map_dpi_region
  */
-HRGN map_dpi_region( HRGN hrgn, UINT dpi_from, UINT dpi_to )
+HRGN map_dpi_region( HRGN hrgn, struct ratio dpi_from, struct ratio dpi_to )
 {
     RGNDATA *data;
     UINT i, size;
@@ -3478,7 +3700,7 @@ HRGN map_dpi_region( HRGN hrgn, UINT dpi_from, UINT dpi_to )
     if (!(data = malloc( size ))) return 0;
     NtGdiGetRegionData( hrgn, size, data );
 
-    if (dpi_from && dpi_to && dpi_from != dpi_to)
+    if (needs_dpi_mapping( dpi_from, dpi_to ))
     {
         RECT *rects = (RECT *)data->Buffer;
         for (i = 0; i < data->rdh.nCount; i++) rects[i] = map_dpi_rect( rects[i], dpi_from, dpi_to );
@@ -3492,7 +3714,7 @@ HRGN map_dpi_region( HRGN hrgn, UINT dpi_from, UINT dpi_to )
 /**********************************************************************
  *              map_dpi_window_rects
  */
-struct window_rects map_dpi_window_rects( struct window_rects rects, UINT dpi_from, UINT dpi_to )
+struct window_rects map_dpi_window_rects( struct window_rects rects, struct ratio dpi_from, struct ratio dpi_to )
 {
     rects.window = map_dpi_rect( rects.window, dpi_from, dpi_to );
     rects.client = map_dpi_rect( rects.client, dpi_from, dpi_to );
@@ -3500,15 +3722,22 @@ struct window_rects map_dpi_window_rects( struct window_rects rects, UINT dpi_fr
     return rects;
 }
 
+/* map value from given DPI to user default screen DPI */
+UINT map_user_dpi( UINT value, struct ratio dpi_from )
+{
+    return muldiv( value, dpi_from.num, USER_DEFAULT_SCREEN_DPI );
+}
+
 /**********************************************************************
  *              map_dpi_point
  */
-POINT map_dpi_point( POINT pt, UINT dpi_from, UINT dpi_to )
+POINT map_dpi_point( POINT pt, struct ratio dpi_from, struct ratio dpi_to )
 {
-    if (dpi_from && dpi_to && dpi_from != dpi_to)
+    if (needs_dpi_mapping( dpi_from, dpi_to ))
     {
-        pt.x = muldiv( pt.x, dpi_to, dpi_from );
-        pt.y = muldiv( pt.y, dpi_to, dpi_from );
+        unsigned int num = dpi_to.num * dpi_from.den, den = dpi_from.num * dpi_to.den;
+        pt.x = muldiv( pt.x, num, den );
+        pt.y = muldiv( pt.y, num, den );
     }
     return pt;
 }
@@ -3518,7 +3747,7 @@ POINT map_dpi_point( POINT pt, UINT dpi_from, UINT dpi_to )
  */
 static POINT point_win_to_phys_dpi( HWND hwnd, POINT pt )
 {
-    UINT raw_dpi, dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
+    struct ratio raw_dpi, dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
     return map_dpi_point( pt, get_dpi_for_window( hwnd ), dpi );
 }
 
@@ -3527,7 +3756,7 @@ static POINT point_win_to_phys_dpi( HWND hwnd, POINT pt )
  */
 POINT point_phys_to_win_dpi( HWND hwnd, POINT pt )
 {
-    UINT raw_dpi, dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
+    struct ratio raw_dpi, dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
     return map_dpi_point( pt, dpi, get_dpi_for_window( hwnd ) );
 }
 
@@ -3536,8 +3765,8 @@ POINT point_phys_to_win_dpi( HWND hwnd, POINT pt )
  */
 POINT point_thread_to_win_dpi( HWND hwnd, POINT pt )
 {
-    UINT dpi = get_thread_dpi(), raw_dpi;
-    if (!dpi) dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
+    struct ratio dpi = get_thread_dpi(), raw_dpi;
+    if (!dpi.num) dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
     return map_dpi_point( pt, dpi, get_dpi_for_window( hwnd ));
 }
 
@@ -3546,8 +3775,8 @@ POINT point_thread_to_win_dpi( HWND hwnd, POINT pt )
  */
 RECT rect_thread_to_win_dpi( HWND hwnd, RECT rect )
 {
-    UINT dpi = get_thread_dpi(), raw_dpi;
-    if (!dpi) dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
+    struct ratio dpi = get_thread_dpi(), raw_dpi;
+    if (!dpi.num) dpi = get_win_monitor_dpi( hwnd, &raw_dpi );
     return map_dpi_rect( rect, dpi, get_dpi_for_window( hwnd ) );
 }
 
@@ -3564,7 +3793,7 @@ static int map_to_dpi( int val, UINT dpi )
     return muldiv( val, dpi, USER_DEFAULT_SCREEN_DPI );
 }
 
-RECT get_virtual_screen_rect( UINT dpi, MONITOR_DPI_TYPE type )
+RECT get_virtual_screen_rect( struct ratio dpi, MONITOR_DPI_TYPE type )
 {
     RECT rect = {0};
 
@@ -3589,10 +3818,11 @@ static UINT get_display_index( const UNICODE_STRING *name )
 
 RECT get_display_rect( const WCHAR *display )
 {
+    struct ratio dpi = get_thread_dpi();
     struct monitor *monitor;
     UNICODE_STRING name;
     RECT rect = {0};
-    UINT index, dpi = get_thread_dpi();
+    UINT index;
 
     RtlInitUnicodeString( &name, display );
     if (!(index = get_display_index( &name ))) return rect;
@@ -3609,7 +3839,7 @@ RECT get_display_rect( const WCHAR *display )
     return rect;
 }
 
-RECT get_primary_monitor_rect( UINT dpi )
+RECT get_primary_monitor_rect( struct ratio dpi )
 {
     struct monitor *monitor;
     RECT rect = {0};
@@ -3626,6 +3856,81 @@ RECT get_primary_monitor_rect( UINT dpi )
     unlock_display_devices();
     return rect;
 }
+
+#ifdef WINE_IOS
+/* iOS-Madeira: env.MADEIRA_VDCFG_PATH (default on since ml-erE115; 0 = off, as before).
+ *
+ * GetDisplayConfigBufferSizes counts every ACTIVE monitor, and the virtual monitor (this port's only one; it has no
+ * source) is active, so it answers "1 path, 2 modes". QueryDisplayConfig skips a monitor without a source and answers
+ * "success, 0 paths, 0 modes": two answers of one driver that disagree. An engine that sizes the window it makes
+ * fullscreen from the source modes QueryDisplayConfig returns then computes its bounding box from no path at all
+ * (seeded with INT_MAX / INT_MIN, so the width wraps to 1): it places a one-pixel window at the 32767 clamp and its
+ * swapchain creation fails. On: QueryDisplayConfig lists the virtual monitor's path as the sizes call says it has, and
+ * DisplayConfigGetDeviceInfo names its source, target and adapter. Off: both answers as before. Nothing but this key
+ * changes any answer. */
+static int ios_vdcfg_path_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_VDCFG_PATH" );
+        /* ml-erE115: on unless set to 0 (also off/false/no): the two answers no longer disagree by default
+         * (R.E.P.O. logged [vdcfg-mismatch] 0 paths after the sizes call said 1). "1" or unset: on. */
+        on = !(e && (!strcmp( e, "0" ) || !strcasecmp( e, "off" ) || !strcasecmp( e, "false" ) || !strcasecmp( e, "no" )));
+        if (on)
+            dprintf( 2, "[vdcfg] ml-erE115 MADEIRA_VDCFG_PATH=%s: QueryDisplayConfig lists the virtual monitor's path (the count "
+                     "GetDisplayConfigBufferSizes gives)\n", e && *e ? e : "unset (default on)" );
+        else
+            dprintf( 2, "[vdcfg] ml-erE115 MADEIRA_VDCFG_PATH=0: QueryDisplayConfig skips the virtual monitor, as before\n" );
+    }
+    return on;
+}
+
+/* Whether QueryDisplayConfig lists this monitor although it has no source: only the virtual monitor, only on. */
+static int ios_vdcfg_lists_sourceless( int key_on, int sourceless, int is_virtual_monitor )
+{
+    return key_on && sourceless && is_virtual_monitor;
+}
+
+/* GetDisplayConfigBufferSizes' last answer, for the mismatch line below. */
+static UINT32 ios_vdcfg_sizes_paths, ios_vdcfg_sizes_modes;
+
+/* The virtual monitor's adapter identity. display_lock must be held. One stable LUID for the process, chosen as
+ * d3dkmt_open_adapter_from_gdi_display_name always did (the DXGI / D3D12 adapter's under MADEIRA_KMT_ADAPTER, else a
+ * registered GPU's, else one allocated here); that function now takes it from here. */
+static LUID ios_virtual_adapter_luid;
+static BOOL ios_virtual_adapter_luid_ready;
+
+static void ios_virtual_luid_locked( LUID *out )
+{
+    if (!ios_virtual_adapter_luid_ready)
+    {
+        struct gpu *first = LIST_ENTRY( list_head( &gpus ), struct gpu, entry );
+        if (madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &ios_virtual_adapter_luid ))
+            dprintf( 2, "[vmode] ml1006 virtual adapter uses the MADEIRA_KMT_ADAPTER luid %08x%08x "
+                     "(the DXGI / D3D12 adapter)\n", (unsigned)ios_virtual_adapter_luid.HighPart,
+                     (unsigned)ios_virtual_adapter_luid.LowPart );
+        else if (!list_empty( &gpus ) && first)
+        {
+            ios_virtual_adapter_luid = first->luid;
+            dprintf( 2, "[vmode] ml1006 virtual adapter adopts the registered GPU luid "
+                     "%08x%08x\n", (unsigned)ios_virtual_adapter_luid.HighPart,
+                     (unsigned)ios_virtual_adapter_luid.LowPart );
+        }
+        else
+        {
+            NtAllocateLocallyUniqueId( &ios_virtual_adapter_luid );
+            dprintf( 2, "[vmode] ml1006 no GPU registered; allocated a SOFTWARE virtual "
+                     "adapter luid %08x%08x (not a hardware identity)\n",
+                     (unsigned)ios_virtual_adapter_luid.HighPart, (unsigned)ios_virtual_adapter_luid.LowPart );
+        }
+        ios_virtual_adapter_luid_ready = TRUE;
+    }
+    *out = ios_virtual_adapter_luid;
+}
+
+static BOOL ios_virtual_enum_display_settings( DWORD index, DEVMODEW *devmode, DWORD flags );   /* below */
+#endif
 
 /**********************************************************************
  *           NtUserGetDisplayConfigBufferSizes    (win32u.@)
@@ -3678,6 +3983,16 @@ LONG WINAPI NtUserGetDisplayConfigBufferSizes( UINT32 flags, UINT32 *num_path_in
     if (flags & QDC_VIRTUAL_MODE_AWARE)
         *num_mode_info += count;
     TRACE( "returning %u paths %u modes\n", *num_path_info, *num_mode_info );
+#ifdef WINE_IOS
+    ios_vdcfg_sizes_paths = *num_path_info;   /* for QueryDisplayConfig's [vdcfg-mismatch] line */
+    ios_vdcfg_sizes_modes = *num_mode_info;
+    {
+        static int logged;
+        if (logged++ < 4)
+            dprintf( 2, "[vdcfg] GetDisplayConfigBufferSizes flags=%#x -> %u paths %u modes\n",
+                     (unsigned)flags, (unsigned)*num_path_info, (unsigned)*num_mode_info );
+    }
+#endif
     return ERROR_SUCCESS;
 }
 
@@ -3846,6 +4161,10 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
     DEVMODEW devmode;
     struct monitor *monitor;
     DWORD retrieve_flags = flags & qdc_retrieve_flags_mask;
+#ifdef WINE_IOS
+    LUID virtual_luid;                              /* MADEIRA_VDCFG_PATH */
+    UINT32 offered_paths = 0, offered_modes = 0, skipped = 0;
+#endif
 
     TRACE( "flags %#x, paths_count %p, paths %p, modes_count %p, modes %p, topology_id %p.\n",
            flags, paths_count, paths, modes_count, modes, topology_id );
@@ -3855,6 +4174,10 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
 
     if (!*paths_count || !*modes_count)
         return ERROR_INVALID_PARAMETER;
+#ifdef WINE_IOS
+    offered_paths = *paths_count;
+    offered_modes = *modes_count;
+#endif
 
     if (retrieve_flags != QDC_ALL_PATHS &&
         retrieve_flags != QDC_ONLY_ACTIVE_PATHS &&
@@ -3887,18 +4210,50 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
 
     LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
     {
+#ifdef WINE_IOS
+        BOOL virtual_path = FALSE;
+#endif
         if (!is_monitor_active( monitor )) continue;
-        if (!monitor->source) continue;
-
-        source_index = monitor->source->id;
-        gpu_luid = &monitor->source->gpu->luid;
-        output_id = monitor->output_id;
-
-        memset( &devmode, 0, sizeof(devmode) );
-        devmode.dmSize = sizeof(devmode);
-        if (!source_get_current_settings( monitor->source, &devmode ))
+#ifdef WINE_IOS
+        if (!monitor->source)
         {
-            goto done;
+            /* iOS-Madeira: env.MADEIRA_VDCFG_PATH = 1 lists the virtual monitor, the one monitor without
+             * a source, as GetDisplayConfigBufferSizes counts it; off (default) it is skipped as before. */
+            if (!ios_vdcfg_lists_sourceless( ios_vdcfg_path_enabled(), 1, monitor == &virtual_monitor ))
+            {
+                skipped++;
+                continue;
+            }
+            virtual_path = TRUE;
+        }
+#else
+        if (!monitor->source) continue;
+#endif
+
+#ifdef WINE_IOS
+        if (virtual_path)
+        {
+            source_index = 0;                       /* the virtual monitor's one source: \\.\DISPLAY1 */
+            output_id = monitor->output_id;
+            ios_virtual_luid_locked( &virtual_luid );
+            gpu_luid = &virtual_luid;
+            memset( &devmode, 0, sizeof(devmode) );
+            devmode.dmSize = sizeof(devmode);
+            ios_virtual_enum_display_settings( ENUM_CURRENT_SETTINGS, &devmode, 0 );
+        }
+        else
+#endif
+        {
+            source_index = monitor->source->id;
+            gpu_luid = &monitor->source->gpu->luid;
+            output_id = monitor->output_id;
+
+            memset( &devmode, 0, sizeof(devmode) );
+            devmode.dmSize = sizeof(devmode);
+            if (!source_get_current_settings( monitor->source, &devmode ))
+            {
+                goto done;
+            }
         }
 
         if (path_index == *paths_count || mode_index == *modes_count)
@@ -3948,6 +4303,30 @@ LONG WINAPI NtUserQueryDisplayConfig( UINT32 flags, UINT32 *paths_count, DISPLAY
 
 done:
     unlock_display_devices();
+#ifdef WINE_IOS
+    {
+        static int logged;   /* the virtual monitor has no path (no source) */
+        if (logged++ < 4)
+            dprintf( 2, "[vdcfg] QueryDisplayConfig flags=%#x -> %ld, %u paths %u modes\n",
+                     (unsigned)flags, (long)ret, (unsigned)path_index, (unsigned)mode_index );
+    }
+    /* Only when the two answers disagree (success, no path, after a sizes answer with paths); twice per process.
+     * An engine that trusts the sizes call can then build a one-pixel window at the 32767 clamp. */
+    if (ret == ERROR_SUCCESS && !path_index && ios_vdcfg_sizes_paths)
+    {
+        static int mismatch;
+        if (mismatch++ < 2)
+            dprintf( 2, "[vdcfg-mismatch] QueryDisplayConfig flags=%#x answered success with 0 paths 0 modes (room for %u paths "
+                     "%u modes offered; %u monitor(s) without a source skipped) after GetDisplayConfigBufferSizes said %u paths "
+                     "%u modes: a program that trusts the sizes call and reads the result finds no monitor; "
+                     "%s\n",
+                     (unsigned)flags, (unsigned)offered_paths, (unsigned)offered_modes, (unsigned)skipped,
+                     (unsigned)ios_vdcfg_sizes_paths, (unsigned)ios_vdcfg_sizes_modes,
+                     /* ml-erE115: the key is on by default now */
+                     ios_vdcfg_path_enabled() ? "MADEIRA_VDCFG_PATH is on, yet no path was listed (ml-erE115)"
+                                              : "env.MADEIRA_VDCFG_PATH = 0 is set; without it the virtual monitor's path is listed (ml-erE115)" );
+    }
+#endif
     return ret;
 }
 
@@ -4070,11 +4449,33 @@ static const struct { short w, h; } ios_standard_modes[] =
  * Programs commonly choose the largest advertised mode on first launch, so
  * the default cap is the session default's pixel count;
  * MADEIRA_EXTENDED_MODES=1 offers modes up to four times it. */
+/* vmode-session-size (Dec 22 2026): MADEIRA_VMODE_SESSION_SIZE=1 keeps the session
+ * default in the list while another mode is programmed, as a real monitor always
+ * lists its native size. Without it the list loses that size as soon as a game goes
+ * fullscreen at, say, 1280x720 (it is only ever listed as the current mode, unless
+ * the standard table happens to hold it), although a mode change to it is accepted
+ * (ios_virtual_change_display_settings). Resident Evil 0 then asks for 1152x800,
+ * the size it read at start, Direct3D 9 refuses the Reset ("fullscreen 1152x800@60
+ * is not an adapter mode") and the game stops with an error box. It is listed LAST,
+ * so every other mode keeps its index. Unset or 0: the list as before. */
+static int ios_vmode_session_size_enabled(void)
+{
+    static int on = -1;
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_VMODE_SESSION_SIZE" );
+        on = e && !strcmp( e, "1" );
+        if (on) dprintf( 2, "[vmode] vmode-session-size rev=1: the session size stays in the mode list while another mode is set (MADEIRA_VMODE_SESSION_SIZE=0 turns this off)\n" );
+    }
+    return on;
+}
+
 static BOOL ios_mode_at_index( UINT index, int *w, int *h )
 {
     int sw, sh, cw, ch;
     const char *extended = getenv( "MADEIRA_EXTENDED_MODES" );  /* 1: list modes up to 4x the session default's pixels */
     BOOL high_modes = extended && !strcmp( extended, "1" );
+    BOOL session_listed;
     UINT i, n = 0;
 
     ios_screen_size( &sw, &sh );
@@ -4087,16 +4488,24 @@ static BOOL ios_mode_at_index( UINT index, int *w, int *h )
 
     cw = ios_screen_def_w ? ios_screen_def_w : sw;
     ch = ios_screen_def_h ? ios_screen_def_h : sh;
+    session_listed = cw == sw && ch == sh;                  /* it is index 0 */
 
     for (i = 0; i < ARRAY_SIZE(ios_standard_modes); i++)
     {
         int mw = ios_standard_modes[i].w, mh = ios_standard_modes[i].h;
 
+        if (mw == cw && mh == ch) session_listed = TRUE;
         if (mw == sw && mh == sh) continue;                     /* already index 0 */
         if ((INT64)mw * mh > (high_modes ? 4 : 1) * (INT64)cw * ch) continue;
         if (++n != index) continue;
         *w = mw;
         *h = mh;
+        return TRUE;
+    }
+    if (!session_listed && index == n + 1 && ios_vmode_session_size_enabled())
+    {
+        *w = cw;
+        *h = ch;
         return TRUE;
     }
     return FALSE;
@@ -4235,11 +4644,11 @@ static void ios_publish_screen_size( BOOL broadcast )
     if (!broadcast) return;
 
     {
-        /* madeira-bcd: how long the broadcast took. Every top-level window of
+        /* iOS-Madeira: how long the broadcast took. Every top-level window of
          * every process is sent WM_DISPLAYCHANGE and may take up to 2 s to
-         * answer, which the caller (a game switching modes) waits through; one
-         * of the candidates for Red Dead Redemption 2 hanging when its Screen
-         * Type is switched to Windowed Borderless (owner, 2026-10-08). */
+         * answer, which the caller (a game switching modes) waits through; a
+         * candidate for a title hanging when it switches to windowed
+         * borderless. */
         static unsigned int said;
         struct timespec t0, t1;
 
@@ -4271,7 +4680,7 @@ static void ios_publish_screen_size_once(void)
      * enough that a server round trip per query would be its own problem.
      * Non-zero means this thread has already resolved the desktop window,
      * which is exactly when there is something to publish to. */
-    if (!NtUserGetThreadInfo()->top_window) return;   /* too early; the next query retries */
+    if (!get_user_thread_info()->top_window) return;   /* too early; the next query retries */
     done = 1;
     ios_publish_screen_size( FALSE );
 }
@@ -4456,8 +4865,6 @@ static NTSTATUS d3dkmt_open_adapter_from_gdi_display_name( D3DKMT_OPENADAPTERFRO
     if (ios_virtual_monitor_active())
     {
         static const WCHAR kmt_display1W[] = {'\\','\\','.','\\','D','I','S','P','L','A','Y','1',0};
-        static LUID virtual_luid;
-        static BOOL virtual_luid_ready;
 
         if (name.Length != (sizeof(kmt_display1W) - sizeof(WCHAR)) ||
             wcsnicmp( name.Buffer, kmt_display1W, ARRAY_SIZE(kmt_display1W) - 1 ))
@@ -4470,30 +4877,7 @@ static NTSTATUS d3dkmt_open_adapter_from_gdi_display_name( D3DKMT_OPENADAPTERFRO
         }
 
         pthread_mutex_lock( &display_lock );
-        if (!virtual_luid_ready)
-        {
-            struct gpu *first = LIST_ENTRY( list_head( &gpus ), struct gpu, entry );
-            if (madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &virtual_luid ))
-                dprintf( 2, "[vmode] ml1006 virtual adapter uses the MADEIRA_KMT_ADAPTER luid %08x%08x "
-                         "(the DXGI / D3D12 adapter)\n", (unsigned)virtual_luid.HighPart,
-                         (unsigned)virtual_luid.LowPart );
-            else if (!list_empty( &gpus ) && first)
-            {
-                virtual_luid = first->luid;
-                dprintf( 2, "[vmode] ml1006 virtual adapter adopts the registered GPU luid "
-                         "%08x%08x\n", (unsigned)virtual_luid.HighPart,
-                         (unsigned)virtual_luid.LowPart );
-            }
-            else
-            {
-                NtAllocateLocallyUniqueId( &virtual_luid );
-                dprintf( 2, "[vmode] ml1006 no GPU registered; allocated a SOFTWARE virtual "
-                         "adapter luid %08x%08x (not a hardware identity)\n",
-                         (unsigned)virtual_luid.HighPart, (unsigned)virtual_luid.LowPart );
-            }
-            virtual_luid_ready = TRUE;
-        }
-        luid_desc.AdapterLuid = virtual_luid;
+        ios_virtual_luid_locked( &luid_desc.AdapterLuid );   /* the same choice as before, now shared with QueryDisplayConfig */
         pthread_mutex_unlock( &display_lock );
 
         if ((status = NtGdiDdDDIOpenAdapterFromLuid( &luid_desc )))
@@ -4562,7 +4946,15 @@ NTSTATUS WINAPI NtUserEnumDisplayDevices( UNICODE_STRING *device, DWORD index,
         if (!is_adapter &&
             (device->Length != (sizeof(display1W) - sizeof(WCHAR)) ||
              wcsnicmp( device->Buffer, display1W, ARRAY_SIZE(display1W) - 1 )))
+        {
+            /* A name this port never handed out (e.g. a
+             * GetMonitorInfo "WinDisc" fed back in) -- say which. */
+            static int refused;
+            if (refused++ < 4)
+                dprintf( 2, "[vmode] EnumDisplayDevices refused device=%s idx=%u flags=%#x\n",
+                         debugstr_us( device ), (unsigned)index, (unsigned)flags );
             return STATUS_UNSUCCESSFUL;
+        }
 
         if (info->cb >= offsetof(DISPLAY_DEVICEW, DeviceName) + sizeof(info->DeviceName))
             asciiz_to_unicode( info->DeviceName,
@@ -4578,46 +4970,46 @@ NTSTATUS WINAPI NtUserEnumDisplayDevices( UNICODE_STRING *device, DWORD index,
             else
                 info->StateFlags = DISPLAY_DEVICE_ATTACHED | DISPLAY_DEVICE_ACTIVE;
         }
+        /* The adapter is the GPU ios_register_virtual_gpu writes to the
+         * registry (Apple, or NVIDIA with DXMT_ENABLE_NVEXT=1), with its PCI
+         * ids and the driver key, so engines that read the driver version
+         * through EnumDisplayDevices find one. Under display_lock, as
+         * lock_display_devices calls it (upstream). */
+        if (is_adapter)
         {
-            /* The adapter is the GPU ios_register_virtual_gpu writes to the
-             * registry, with its PCI id and driver key; the monitor has its
-             * device instance id, or its device interface path with
-             * EDD_GET_DEVICE_INTERFACE_NAME (an adapter has none, on Windows
-             * either). Programs walk adapter -> monitor -> interface to find the
-             * GPU that drives their monitor (Ghost of Tsushima asks
-             * EnumDisplayDevices(L"\\.\DISPLAY1", 0, EDD_GET_DEVICE_INTERFACE_NAME)). */
+            pthread_mutex_lock( &display_lock );
+            ios_register_virtual_gpu();
+            pthread_mutex_unlock( &display_lock );
+        }
+        {
+            /* What DeviceID / DeviceKey say; also for the log line. */
             char id[MAX_PATH] = "", key[MAX_PATH] = "";
 
-            if (is_adapter)
+            if (is_adapter && !(flags & EDD_GET_DEVICE_INTERFACE_NAME))
             {
                 UINT16 vendor, device_id;
-
-                pthread_mutex_lock( &display_lock );
-                ios_register_virtual_gpu();
-                pthread_mutex_unlock( &display_lock );
                 ios_virtual_gpu_ids( &vendor, &device_id );
-                if (!(flags & EDD_GET_DEVICE_INTERFACE_NAME))
-                    snprintf( id, sizeof(id), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", vendor, device_id );
+                snprintf( id, sizeof(id), "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00", vendor, device_id );
+            }
+            /* The monitor's ids, which upstream leaves empty (an adapter has
+             * no interface name, on Windows either). Programs walk adapter ->
+             * monitor -> interface to find the GPU that drives their monitor. */
+            else if (!is_adapter && ios_vmon_ids_enabled()) ios_vmon_device_id( flags, id, sizeof(id) );
+            if (is_adapter)
                 snprintf( key, sizeof(key), "%s\\Video\\%s\\0000", control_keyA, ios_video_guidA );
-            }
-            else
-            {
-                if (flags & EDD_GET_DEVICE_INTERFACE_NAME)
-                    snprintf( id, sizeof(id), "\\\\?\\DISPLAY#Default_Monitor#4&madeira&0&UID0#%s", guid_devinterface_monitorA );
-                else
-                    snprintf( id, sizeof(id), "MONITOR\\Default_Monitor\\%s\\0000", guid_devclass_monitorA );
-                snprintf( key, sizeof(key), "%s\\Class\\%s\\0000", control_keyA, guid_devclass_monitorA );
-            }
+            else if (ios_vmon_ids_enabled()) ios_vmon_device_key( key, sizeof(key) );
+
             if (info->cb >= offsetof(DISPLAY_DEVICEW, DeviceID) + sizeof(info->DeviceID))
                 asciiz_to_unicode( info->DeviceID, id );
             if (info->cb >= offsetof(DISPLAY_DEVICEW, DeviceKey) + sizeof(info->DeviceKey))
                 asciiz_to_unicode( info->DeviceKey, key );
-        }
-        {
-            static int logged;
-            if (logged++ < 4)
-                dprintf(2, "[vmode] synthesized EnumDisplayDevices %s idx=%u\n",
-                        is_adapter ? "adapter" : "monitor", index);
+            {
+                static int logged;
+                if (logged++ < 8)
+                    dprintf(2, "[vmode] synthesized EnumDisplayDevices %s idx=%u flags=%#x cb=%u id=%s key=%s\n",
+                            is_adapter ? "adapter" : "monitor", index, (unsigned)flags,
+                            (unsigned)info->cb, id[0] ? id : "(empty)", key[0] ? key : "(empty)");
+            }
         }
         return STATUS_SUCCESS;
     }
@@ -5515,7 +5907,7 @@ BOOL WINAPI NtUserEnumDisplayMonitors( HDC hdc, RECT *rect, MONITORENUMPROC proc
     return ret;
 }
 
-static BOOL get_monitor_info( HMONITOR handle, MONITORINFO *info, UINT dpi )
+static BOOL get_monitor_info( HMONITOR handle, MONITORINFO *info, struct ratio dpi )
 {
     struct monitor *monitor;
 
@@ -5539,23 +5931,24 @@ static BOOL get_monitor_info( HMONITOR handle, MONITORINFO *info, UINT dpi )
     return FALSE;
 }
 
-static HMONITOR monitor_from_rect( const RECT *rect, UINT flags, UINT dpi )
+static HMONITOR monitor_from_rect( const RECT *rect, UINT flags, struct ratio dpi_from )
 {
+    struct ratio dpi = {system_dpi, 1};
     struct monitor *monitor;
     HMONITOR ret = 0;
     RECT r;
 
-    r = map_dpi_rect( *rect, dpi, system_dpi );
+    r = map_dpi_rect( *rect, dpi_from, dpi );
 
     if (!lock_display_devices( FALSE )) return 0;
-    if ((monitor = get_monitor_from_rect( r, flags, system_dpi, MDT_DEFAULT ))) ret = monitor->handle;
+    if ((monitor = get_monitor_from_rect( r, flags, dpi, MDT_DEFAULT ))) ret = monitor->handle;
     unlock_display_devices();
 
     TRACE( "%s flags %x returning %p\n", wine_dbgstr_rect(rect), flags, ret );
     return ret;
 }
 
-MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi )
+MONITORINFO monitor_info_from_rect( RECT rect, struct ratio dpi )
 {
     MONITORINFO info = {.cbSize = sizeof(info)};
     struct monitor *monitor;
@@ -5568,12 +5961,12 @@ MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi )
     return info;
 }
 
-UINT monitor_dpi_from_rect( RECT rect, UINT dpi, UINT *raw_dpi )
+struct ratio monitor_dpi_from_rect( RECT rect, struct ratio dpi, struct ratio *raw_dpi )
 {
+    struct ratio ret = {system_dpi, 1}, x, y;
     struct monitor *monitor;
-    UINT ret = system_dpi, x, y;
 
-    if (!lock_display_devices( FALSE )) return 0;
+    if (!lock_display_devices( FALSE )) return no_dpi;
     if ((monitor = get_monitor_from_rect( rect, MONITOR_DEFAULTTONEAREST, dpi, MDT_DEFAULT )))
     {
         *raw_dpi = monitor_get_dpi( monitor, MDT_RAW_DPI, &x, &y );
@@ -5585,7 +5978,7 @@ UINT monitor_dpi_from_rect( RECT rect, UINT dpi, UINT *raw_dpi )
 }
 
 /* see MonitorFromWindow */
-HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi )
+HMONITOR monitor_from_window( HWND hwnd, UINT flags, struct ratio dpi )
 {
     RECT rect;
     WINDOWPLACEMENT wp;
@@ -5593,7 +5986,7 @@ HMONITOR monitor_from_window( HWND hwnd, UINT flags, UINT dpi )
     TRACE( "(%p, 0x%08x)\n", hwnd, flags );
 
     wp.length = sizeof(wp);
-    if (is_iconic( hwnd ) && NtUserGetWindowPlacement( hwnd, &wp ))
+    if (is_iconic( hwnd ) && get_window_placement( hwnd, &wp ))
         return monitor_from_rect( &wp.rcNormalPosition, flags, dpi );
 
     if (get_window_rect( hwnd, &rect, dpi ))
@@ -5646,7 +6039,14 @@ BOOL WINAPI NtUserGetDpiForMonitor( HMONITOR monitor, UINT type, UINT *x, UINT *
     {
     case DPI_AWARENESS_UNAWARE:      *x = *y = USER_DEFAULT_SCREEN_DPI; break;
     case DPI_AWARENESS_SYSTEM_AWARE: *x = *y = system_dpi; break;
-    default:                         get_monitor_dpi( monitor, type, x, y ); break;
+    default:
+    {
+        struct ratio dpi_x, dpi_y;
+        get_monitor_dpi( monitor, type, &dpi_x, &dpi_y );
+        *x = round_dpi( dpi_x );
+        *y = round_dpi( dpi_y );
+        break;
+    }
     }
     return TRUE;
 }
@@ -5672,7 +6072,7 @@ BOOL WINAPI NtUserPerMonitorDPIPhysicalToLogicalPoint( HWND hwnd, POINT *pt )
     RECT rect;
     BOOL ret = FALSE;
 
-    if (get_window_rect( hwnd, &rect, 0 ) &&
+    if (get_window_rect( hwnd, &rect, no_dpi ) &&
         pt->x >= rect.left && pt->y >= rect.top && pt->x <= rect.right && pt->y <= rect.bottom)
     {
         *pt = point_phys_to_win_dpi( hwnd, *pt );
@@ -6749,6 +7149,8 @@ void sysparams_init(void)
     pthread_mutex_init( &user_mutex, &attr );
     pthread_mutexattr_destroy( &attr );
 
+    init_default_gamma_ramp();
+
     if ((hkey = reg_create_ascii_key( hkcu_key, "Keyboard Layout\\Preload", 0, NULL )))
     {
         if (NtUserGetKeyboardLayoutName( layout ))
@@ -6787,6 +7189,29 @@ void sysparams_init(void)
     }
     if (!system_dpi) system_dpi = USER_DEFAULT_SCREEN_DPI;
 
+#ifdef WINE_IOS
+    /* fix: system-dpi-96. The virtual monitor (ios_screen_size) and the app's
+     * compositor and pointer mapping (Winios.m, desk=WxH) count the guest's
+     * pixels at 96 dpi. A prefix whose LogPixels is not 96 makes win32u scale
+     * every DPI-unaware program's windows by LogPixels/96: with 144 a
+     * 1160x536 desktop becomes 1740x804 physical pixels on a 1160x536
+     * monitor, and the pointer, clamped to the monitor, reaches only the
+     * top-left 2/3 of the game. The line below is logged whenever the value
+     * is not 96 (logging only). env.MADEIRA_SYSTEM_DPI_96 = 1 makes this
+     * process use 96 whatever the registry says; unset or 0 changes nothing. */
+    if (system_dpi != USER_DEFAULT_SCREEN_DPI)
+    {
+        const char *e = getenv( "MADEIRA_SYSTEM_DPI_96" );
+        int force = e && (!strcmp( e, "1" ) || !strcasecmp( e, "on" ) || !strcasecmp( e, "true" ) || !strcasecmp( e, "yes" ));
+
+        dprintf( 2, "[system-dpi] LogPixels=%u (not 96): windows of DPI-unaware programs are scaled %u/96 against the "
+                 "virtual monitor; %s\n", (unsigned)system_dpi, (unsigned)system_dpi,
+                 force ? "MADEIRA_SYSTEM_DPI_96=1: using 96 for this process"
+                       : "env.MADEIRA_SYSTEM_DPI_96 = 1 uses 96" );
+        if (force) system_dpi = USER_DEFAULT_SCREEN_DPI;
+    }
+#endif
+
     /* FIXME: what do the DpiScalingVer flags mean? */
     get_dword_entry( (union sysparam_all_entry *)&entry_DPISCALINGVER, 0, &dpi_scaling, 0 );
 
@@ -6801,7 +7226,7 @@ void sysparams_init(void)
 
     /* open the app-specific key */
 
-    appname = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
+    appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
     if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
     if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
     len = lstrlenW( appname );
@@ -6836,6 +7261,8 @@ void sysparams_init(void)
         grab_fullscreen = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "Decorated", buffer, sizeof(buffer) ))
         decorated_mode = IS_OPTION_TRUE( buffer[0] );
+    if (!get_config_key( hkey, appkey, "UseEGL", buffer, sizeof(buffer) ))
+        use_egl = IS_OPTION_TRUE( buffer[0] );
     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
         emulate_modeset = IS_OPTION_TRUE( buffer[0] );
 
@@ -7205,7 +7632,7 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
     case SPI_GETWORKAREA:
     {
         MONITORINFO info = {.cbSize = sizeof(info)};
-        UINT dpi = get_thread_dpi();
+        struct ratio dpi = get_thread_dpi();
 
         if (!ptr) return FALSE;
 
@@ -8372,15 +8799,22 @@ static void thread_detach(void)
     struct user_thread_info *thread_info = get_user_thread_info();
 
     destroy_thread_windows();
+    destroy_thread_pointers();
     user_driver->pThreadDetach();
 
     free( thread_info->rawinput );
 
     cleanup_imm_thread();
+    cleanup_opengl_thread();
     NtClose( thread_info->server_queue );
     if (thread_info->idle_event) NtClose( thread_info->idle_event );
     free( thread_info->session_data );
     free( thread_info->mouse_tracking_info );
+    free( thread_info );
+    {
+        extern void ios_forget_user_thread_info(void);   /* wine/dlls/win32u/syscall.c */
+        ios_forget_user_thread_info();
+    }
 
     exiting_thread_id = 0;
 }
@@ -8465,7 +8899,7 @@ ULONG_PTR WINAPI NtUserCallOneParam( ULONG_PTR arg, ULONG code )
         return get_sys_color( arg );
 
     case NtUserCallOneParam_GetPrimaryMonitorRect:
-        *(RECT *)arg = get_primary_monitor_rect( 0 );
+        *(RECT *)arg = get_primary_monitor_rect( no_dpi );
         return 1;
 
     case NtUserCallOneParam_GetSysColorBrush:
@@ -8541,7 +8975,7 @@ ULONG_PTR WINAPI NtUserCallTwoParam( ULONG_PTR arg1, ULONG_PTR arg2, ULONG code 
     }
 
     case NtUserCallTwoParam_GetVirtualScreenRect:
-        *(RECT *)arg1 = get_virtual_screen_rect( 0, arg2 );
+        *(RECT *)arg1 = get_virtual_screen_rect( no_dpi, arg2 );
         return 1;
 
     /* Madeira/iOS (ml668): the host gamepad slot. Body in
@@ -8568,7 +9002,13 @@ ULONG_PTR WINAPI NtUserCallTwoParam( ULONG_PTR arg1, ULONG_PTR arg2, ULONG code 
 /***********************************************************************
  *           NtUserDisplayConfigGetDeviceInfo    (win32u.@)
  */
+#ifdef WINE_IOS
+/* iOS-Madeira: the body is upstream's; NtUserDisplayConfigGetDeviceInfo below
+ * wraps it to log what a program asks ([vdcfg]). */
+static NTSTATUS display_config_get_device_info( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet )
+#else
 NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet )
+#endif
 {
     NTSTATUS ret = STATUS_UNSUCCESSFUL;
     char buffer[CCHDEVICENAME];
@@ -8602,6 +9042,21 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
+#ifdef WINE_IOS
+        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig); this
+         * names its source. Off (default), or any other id or adapter: the answer above, as before. */
+        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled() && !source_name->header.id)
+        {
+            LUID virtual_luid;
+
+            ios_virtual_luid_locked( &virtual_luid );
+            if (!memcmp( &source_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
+            {
+                asciiz_to_unicode( source_name->viewGdiDeviceName, "\\\\.\\DISPLAY1" );
+                ret = STATUS_SUCCESS;
+            }
+        }
+#endif
 
         unlock_display_devices();
         return ret;
@@ -8624,7 +9079,26 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
         LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
         {
             if (target_name->header.id != monitor->output_id) continue;
-            /* madeira-bcd: the virtual monitor (the only one on iOS since the WoW64
+#ifdef WINE_IOS
+            /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig); this
+             * names its target. Off (default): skipped as before. */
+            if (!monitor->source && ios_vdcfg_lists_sourceless( ios_vdcfg_path_enabled(), 1, monitor == &virtual_monitor ))
+            {
+                LUID virtual_luid;
+                char path[128];
+
+                ios_virtual_luid_locked( &virtual_luid );
+                if (memcmp( &target_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) )) continue;
+                target_name->outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+                snprintf( buffer, ARRAY_SIZE(buffer), "Display%u", monitor->output_id + 1 );
+                asciiz_to_unicode( target_name->monitorFriendlyDeviceName, buffer );
+                ios_vmon_device_id( EDD_GET_DEVICE_INTERFACE_NAME, path, sizeof(path) );
+                asciiz_to_unicode( target_name->monitorDevicePath, path );
+                ret = STATUS_SUCCESS;
+                break;
+            }
+#endif
+            /* iOS-Madeira: the virtual monitor (the only one on iOS since the WoW64
              * series) has no source; QueryDisplayConfig reports no path for it either. */
             if (!monitor->source) continue;
             if (memcmp( &target_name->header.adapterId, &monitor->source->gpu->luid,
@@ -8674,7 +9148,7 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
         LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
         {
             if (preferred_mode->header.id != monitor->output_id) continue;
-            /* madeira-bcd: the virtual monitor (the only one on iOS since the WoW64
+            /* iOS-Madeira: the virtual monitor (the only one on iOS since the WoW64
              * series) has no source; QueryDisplayConfig reports no path for it either. */
             if (!monitor->source) continue;
             if (memcmp( &preferred_mode->header.adapterId, &monitor->source->gpu->luid,
@@ -8763,6 +9237,29 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
             ret = STATUS_SUCCESS;
             break;
         }
+#ifdef WINE_IOS
+        /* iOS-Madeira: MADEIRA_VDCFG_PATH = 1 lists the virtual monitor's path (QueryDisplayConfig), whose adapter is
+         * the virtual one: it gets the registry GPU's interface name. Off (default), or another adapter: the answer above. */
+        if (ret != STATUS_SUCCESS && ios_vdcfg_path_enabled())
+        {
+            LUID virtual_luid;
+
+            ios_virtual_luid_locked( &virtual_luid );
+            if (!memcmp( &adapter_name->header.adapterId, &virtual_luid, sizeof(virtual_luid) ))
+            {
+                struct madeira_kmt_identity kmt_id;
+
+                madeira_kmt_identity( &kmt_id );
+                snprintf( buffer, ARRAY_SIZE(buffer), "\\\\?\\%s\\%s", kmt_id.path, guid_devinterface_display_adapterA );
+                for (i = 4; buffer[i]; ++i)
+                {
+                    if (buffer[i] == '\\') buffer[i] = '#';
+                }
+                asciiz_to_unicode( adapter_name->adapterDevicePath, buffer );
+                ret = STATUS_SUCCESS;
+            }
+        }
+#endif
 
         unlock_display_devices();
         return ret;
@@ -8782,7 +9279,7 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
         LIST_FOR_EACH_ENTRY(monitor, &monitors, struct monitor, entry)
         {
             if (color_info->header.id != monitor->output_id) continue;
-            /* madeira-bcd: the virtual monitor (the only one on iOS since the WoW64
+            /* iOS-Madeira: the virtual monitor (the only one on iOS since the WoW64
              * series) has no source; QueryDisplayConfig reports no path for it either. */
             if (!monitor->source) continue;
             if (memcmp( &color_info->header.adapterId, &monitor->source->gpu->luid,
@@ -8824,6 +9321,99 @@ NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEAD
     }
 }
 
+#ifdef WINE_IOS
+/* iOS-Madeira: env.MADEIRA_VDCFG_PATH = 1, the last two answers for the listed virtual path. Unity asks for the
+ * target's preferred mode and its advanced colour info before it accepts a fullscreen mode; the generic answers
+ * skip the source-less virtual monitor, so the game read 0x0, made a zero-width render texture and drew nothing
+ * (REPLACED: a white screen). Answered only on, only for the virtual monitor's target on the virtual adapter
+ * LUID that QueryDisplayConfig listed, and only when the generic answer failed. The preferred mode is the
+ * current virtual mode, the same one the path's source and target modes carry. */
+static NTSTATUS ios_vdcfg_virtual_device_info( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet )
+{
+    LUID virtual_luid;
+    DEVMODEW devmode;
+    BOOL ours;
+
+    if (packet->type != DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE &&
+        packet->type != DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO)
+        return STATUS_UNSUCCESSFUL;
+
+    if (!lock_display_devices( FALSE )) return STATUS_UNSUCCESSFUL;
+    ios_virtual_luid_locked( &virtual_luid );
+    ours = list_head( &monitors ) == &virtual_monitor.entry && !virtual_monitor.source &&
+           packet->id == virtual_monitor.output_id &&
+           !memcmp( &packet->adapterId, &virtual_luid, sizeof(virtual_luid) );
+    memset( &devmode, 0, sizeof(devmode) );
+    devmode.dmSize = sizeof(devmode);
+    if (ours && !ios_virtual_enum_display_settings( ENUM_CURRENT_SETTINGS, &devmode, 0 )) ours = FALSE;
+    unlock_display_devices();
+    if (!ours || !devmode.dmPelsWidth || !devmode.dmPelsHeight) return STATUS_UNSUCCESSFUL;
+
+    if (packet->type == DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE)
+    {
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE *preferred = (DISPLAYCONFIG_TARGET_PREFERRED_MODE *)packet;
+        DISPLAYCONFIG_VIDEO_SIGNAL_INFO *signal = &preferred->targetMode.targetVideoSignalInfo;
+        UINT32 freq = devmode.dmDisplayFrequency ? devmode.dmDisplayFrequency : 60;
+
+        if (packet->size < sizeof(*preferred)) return STATUS_INVALID_PARAMETER;
+        memset( &preferred->width, 0, sizeof(*preferred) - offsetof(DISPLAYCONFIG_TARGET_PREFERRED_MODE, width) );
+        preferred->width = devmode.dmPelsWidth;
+        preferred->height = devmode.dmPelsHeight;
+        signal->pixelRate = (UINT64)freq * preferred->width * preferred->height;
+        signal->hSyncFreq.Numerator = freq * preferred->width;
+        signal->hSyncFreq.Denominator = 1;
+        signal->vSyncFreq.Numerator = freq;
+        signal->vSyncFreq.Denominator = 1;
+        signal->activeSize.cx = signal->totalSize.cx = preferred->width;
+        signal->activeSize.cy = signal->totalSize.cy = preferred->height;
+        signal->videoStandard = D3DKMDT_VSS_OTHER;
+        signal->scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+        return STATUS_SUCCESS;
+    }
+    else
+    {
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO *color = (DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO *)packet;
+
+        if (packet->size < sizeof(*color)) return STATUS_INVALID_PARAMETER;
+        color->advancedColorSupported = 0;   /* no HDR on the virtual monitor */
+        color->advancedColorEnabled = 0;
+        color->wideColorEnforced = 0;
+        color->advancedColorForceDisabled = 0;
+        color->colorEncoding = DISPLAYCONFIG_COLOR_ENCODING_RGB;
+        color->bitsPerColorChannel = 8;
+        return STATUS_SUCCESS;
+    }
+}
+
+NTSTATUS WINAPI NtUserDisplayConfigGetDeviceInfo( DISPLAYCONFIG_DEVICE_INFO_HEADER *packet )
+{
+    NTSTATUS ret = display_config_get_device_info( packet );
+    static int logged;
+
+    if (ret != STATUS_SUCCESS && packet && packet->size >= sizeof(*packet) && ios_vdcfg_path_enabled())
+    {
+        NTSTATUS virtual_ret = ios_vdcfg_virtual_device_info( packet );
+        if (virtual_ret != STATUS_UNSUCCESSFUL)
+        {
+            static int vlogged;
+            ret = virtual_ret;
+            if (vlogged++ < 4)
+                dprintf( 2, "[vdcfg] MADEIRA_VDCFG_PATH=1: DisplayConfigGetDeviceInfo type=%d answered for the "
+                         "virtual monitor -> %#x\n", (int)packet->type, (unsigned)ret );
+        }
+    }
+
+    /* type: 1 source name, 2 target name, 3 preferred mode, 4 adapter name,
+     * 9 advanced colour info ... (DISPLAYCONFIG_DEVICE_INFO_TYPE) */
+    if (logged++ < 12)
+        dprintf( 2, "[vdcfg] DisplayConfigGetDeviceInfo type=%d id=%u adapter=%08x:%08x -> %#x\n",
+                 packet ? (int)packet->type : -1, packet ? (unsigned)packet->id : 0,
+                 packet ? (unsigned)packet->adapterId.HighPart : 0, packet ? (unsigned)packet->adapterId.LowPart : 0,
+                 (unsigned)ret );
+    return ret;
+}
+#endif
+
 /******************************************************************************
  *           NtGdiDdDDIEnumAdapters2    (win32u.@)
  */
@@ -8834,6 +9424,11 @@ NTSTATUS WINAPI NtGdiDdDDIEnumAdapters2( D3DKMT_ENUMADAPTERS2 *desc )
     D3DKMT_CLOSEADAPTER close_adapter;
     NTSTATUS status = STATUS_SUCCESS;
     UINT idx = 0, count = 0;
+#ifdef WINE_IOS
+    static int logged;   /* [vkmt] trace, first 8 calls */
+    LUID kmt_luid;
+    BOOL kmt = FALSE;
+#endif
 
     TRACE( "(%p)\n", desc );
 
@@ -8842,6 +9437,11 @@ NTSTATUS WINAPI NtGdiDdDDIEnumAdapters2( D3DKMT_ENUMADAPTERS2 *desc )
     if (!desc->pAdapters)
     {
         desc->NumAdapters = ARRAY_SIZE(current_gpus);
+#ifdef WINE_IOS
+        if (madeira_kmt_trace_enabled() && logged++ < 8)
+            dprintf( 2, "[vkmt] tid=%04x D3DKMTEnumAdapters2(NULL) -> 0, room for %u adapters (size query)\n",
+                     (unsigned)GetCurrentThreadId(), (unsigned)desc->NumAdapters );
+#endif
         return STATUS_SUCCESS;
     }
 
@@ -8859,21 +9459,26 @@ NTSTATUS WINAPI NtGdiDdDDIEnumAdapters2( D3DKMT_ENUMADAPTERS2 *desc )
     unlock_display_devices();
 
 #ifdef WINE_IOS
-    /* iOS-Madeira, MADEIRA_KMT_ADAPTER=1: the virtual-monitor regime has no GPU
-     * in `gpus`; list the one DXGI / madeira_d3d12 / NVAPI report, by their
-     * LUID, driving the virtual monitor's one source. */
-    if (!count && madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &open_adapter_from_luid.AdapterLuid ))
+    /* iOS-Madeira, MADEIRA_KMT_ADAPTER=1: the virtual-monitor regime has no
+     * GPU in `gpus`; list the one DXGI / madeira_d3d12 / NVAPI report, by
+     * their LUID, driving the virtual monitor's one source. */
+    if (!count && madeira_kmt_adapter_enabled() && madeira_kmt_adapter_luid( &kmt_luid ))
     {
-        if (!desc->NumAdapters) return STATUS_BUFFER_TOO_SMALL;
-        if (!(status = NtGdiDdDDIOpenAdapterFromLuid( &open_adapter_from_luid )))
+        kmt = TRUE;
+        if (!desc->NumAdapters) status = STATUS_BUFFER_TOO_SMALL;
+        else
         {
-            desc->pAdapters[0].hAdapter = open_adapter_from_luid.hAdapter;
-            desc->pAdapters[0].AdapterLuid = open_adapter_from_luid.AdapterLuid;
-            desc->pAdapters[0].NumOfSources = 1;
-            desc->pAdapters[0].bPrecisePresentRegionsPreferred = FALSE;
-            desc->NumAdapters = 1;
+            open_adapter_from_luid.AdapterLuid = kmt_luid;
+            if (!(status = NtGdiDdDDIOpenAdapterFromLuid( &open_adapter_from_luid )))
+            {
+                desc->pAdapters[0].hAdapter = open_adapter_from_luid.hAdapter;
+                desc->pAdapters[0].AdapterLuid = kmt_luid;
+                desc->pAdapters[0].NumOfSources = 1;
+                desc->pAdapters[0].bPrecisePresentRegionsPreferred = FALSE;
+                desc->NumAdapters = 1;
+            }
         }
-        return status;
+        goto done;
     }
 #endif
 
@@ -8920,6 +9525,20 @@ NTSTATUS WINAPI NtGdiDdDDIEnumAdapters2( D3DKMT_ENUMADAPTERS2 *desc )
     desc->NumAdapters = idx;
 
 done:
+#ifdef WINE_IOS
+    if (madeira_kmt_trace_enabled() && logged++ < 8)
+    {
+        if (kmt)
+            dprintf( 2, "[vkmt] tid=%04x D3DKMTEnumAdapters2 -> %#x, %u adapters (MADEIRA_KMT_ADAPTER: the "
+                     "DXGI/D3D12 adapter, luid %08x:%08x, hAdapter %#x)\n", (unsigned)GetCurrentThreadId(),
+                     (unsigned)status, status ? 0u : 1u, (unsigned)kmt_luid.HighPart, (unsigned)kmt_luid.LowPart,
+                     status ? 0u : (unsigned)desc->pAdapters[0].hAdapter );
+        else   /* the virtual-monitor regime lists no GPU here */
+            dprintf( 2, "[vkmt] tid=%04x D3DKMTEnumAdapters2 -> %#x, %u adapters (registered GPU is not in the "
+                     "list%s)\n", (unsigned)GetCurrentThreadId(), (unsigned)status, (unsigned)count,
+                     madeira_kmt_adapter_enabled() ? "" : "; env.MADEIRA_KMT_ADAPTER = 1 lists it" );
+    }
+#endif
     while (count) gpu_release( current_gpus[--count] );
     return status;
 }
@@ -9013,6 +9632,15 @@ NTSTATUS WINAPI NtGdiDdDDIOpenAdapterFromDeviceName( D3DKMT_OPENADAPTERFROMDEVIC
     }
 
 done:
+#ifdef WINE_IOS
+    {
+        static int logged;   /* [vkmt] trace */
+        if (madeira_kmt_trace_enabled() && logged++ < 8)
+            dprintf( 2, "[vkmt] tid=%04x OpenAdapterFromDeviceName %s -> %#x hAdapter=%#x\n",
+                     (unsigned)GetCurrentThreadId(), debugstr_w(desc->pDeviceName), status,
+                     status ? 0u : (unsigned)desc->hAdapter );
+    }
+#endif
     free( name );
     TRACE( "%s -> %#x.\n", debugstr_w(desc->pDeviceName), status );
     return status;

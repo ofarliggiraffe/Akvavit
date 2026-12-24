@@ -6,7 +6,8 @@ groups them the same way. Keep this list exact: a file moves from "Madeira's
 Swift, to replace" to "Ours" only when our own version has replaced it.
 
 Nothing of Madeira's is copied into this folder. Madeira's files are compiled
-from where they are in the repository (`app/`), unchanged.
+from where they are in the repository (`app/`, Madeira 0.3.2), unchanged except
+for the hooks listed under "Our hooks in Madeira's files".
 
 ## Ours
 
@@ -51,12 +52,12 @@ Written for Akvavit. Where a file stands in for something of Madeira's, it says 
 | `Kit/JIT.swift` | AkvavitKit's JIT model. **For now it drives Madeira's JIT code** (`JITCoordinator`, `OnDevicePairing`, `StikJITHelper`); its public API is ours and stays when that code is replaced. |
 | `Kit/JITRouteProbe.swift` | **Temporary experiment** (with `App/Test/JITRouteTestView.swift`): whether the debugger can reach the iPhone's developer services without the VPN. Ours; it calls Madeira's tunnel code (`madeira_rppairing_install_profile`) where it is. |
 | `Kit/Engine/module.modulemap`, `Kit/Engine/MadeiraEngine.h` | Make Madeira's C interface (its bridging header) a module. |
-| `Kit/MadeiraSupport/Shims.swift` | Stand-ins for three things of Madeira's interface code that its compiled-in files refer to (`ExternalDrives`, `OnboardingModel`, `DeviceLoadDiagnostics`). `DeviceLoadDiagnostics.thermalName` names the four thermal states, as Madeira's does. These go when the files that need them are replaced. |
+| `Kit/MadeiraSupport/Shims.swift` | Stand-ins for the parts of Madeira's app that its compiled-in files refer to and Akvavit leaves out: external drives, its setup, load diagnostics, its log trail (the part that is uploaded), Steam friends, its library model, automatic runtimes, a game's own config lines and settings files, translations, and controller navigation in lists. They do nothing, except `DeviceLoadDiagnostics.thermalName` and `DockGameSession.isMicrosoftKey`, which answer as Madeira's do. These go when the files that need them are replaced. |
 | `Kit/MadeiraSupport/EngineCallbacks.swift` | `winios_mouse_routing_enabled`, which Madeira's native code calls; the same rule as Madeira's (on unless `env.MADEIRA_MOUSE_ROUTING = 0`). |
 | `scripts/embed-stikjit.sh`, `scripts/sign-bundled-dylibs.sh` | Build phases. They do the same jobs as the inline scripts in Madeira's project (StikJIT into Frameworks; the licence check and dylib signing). |
-| `../App/AkvavitTunnel.swift` | Our JIT VPN (also in Madeira's app), and our own LocalDevVPN fallback for copies without the Network Extensions capability (written from LocalDevVPN's URL handler; none of Madeira's LocalDevVPN code). |
-| `../App/AkvavitSteamPoll.swift`, `AkvavitSteamRedist.swift`, `AkvavitInstallScripts.swift`, `AkvavitInstallScriptExtras.swift`, `AkvavitSessionLogs.swift`, `AkvavitVCRuntime.swift` | Our earlier additions to Madeira's app, shared. They are written against Madeira's types (`MadeiraDock`, `LogStore`…) and change with them. |
-| `../Tunnel/*` | The tunnel extension (also in Madeira's app). |
+| `../App/AkvavitTunnel.swift` | Our JIT VPN, and our own LocalDevVPN fallback for copies without the Network Extensions capability (written from LocalDevVPN's URL handler; none of Madeira's LocalDevVPN code). |
+| `../App/AkvavitSteamPoll.swift`, `AkvavitInstallScripts.swift`, `AkvavitInstallScriptExtras.swift`, `AkvavitSessionLogs.swift`, `AkvavitVCRuntime.swift` | Sign-in polling, rules for one-time installs, the scripts' "Copy Folders" and 32-bit MFC, called from our hooks in Madeira's files; and the pruning of session logs, called from `Kit/Session.swift`. They are written against Madeira's types (`MadeiraDock`, `LogStore`…) and change with them. |
+| `../Tunnel/*` | The tunnel extension. |
 
 ## Third-party files (not Madeira's)
 
@@ -73,8 +74,8 @@ Used as they are, like Wine or FEX. Each is a unit with an interface we call.
 | Component | Files |
 |---|---|
 | Native engine | The static libraries from `akvavit/scripts/build-native.sh`: Wine's unix side (`libntdll_unix`, `libwin32u_unix`, `libwineserver`), DXMT, FEX, FFmpeg, GnuTLS, `libmadeira_rppairing`. |
-| Native glue | `app/Madeira/`: `JITAllocator.c`, `FEXBridge.mm`, `WineServerBridge.m`, `WineProcessBridge.m`, `wine_stubs.c`, `PrefixExtractor.c`, `IOSDisplayShim.m`, `PadOutput.m`, `Winios/` (`Winios.m`, `WiniosGL.m`, `WiniosCursor.c`, `WiniosGamepad.c`). Its interface: `Madeira-Bridging-Header.h` and the headers it includes. |
-| Bundled files | `app/Madeira/`: the DLL farms (`aarch64-windows`, `arm64ec-windows`, `i386-windows`), `nls`, `compat`, `gl`, `vulkan`, `d3d12`, `x86_64-opengl`, `x86_64-vcruntime`, `i386-vcruntime`, `legal`, `licenses`, `prefix-template.tar.gz`, `cacert.pem`, `madeira-jit.js` (the debugger script). Wine Mono through `build/wine-mono/bundle.sh`. |
+| Native glue | `app/Madeira/`: `JITAllocator.c`, `FEXBridge.mm`, `WineServerBridge.m`, `WineProcessBridge.m`, `wine_stubs.c`, `PrefixExtractor.c`, `IOSDisplayShim.m`, `DonorPool.m`, `MemoryHostTest.m`, `PadOutput.m`, `Winios/` (`Winios.m`, `WiniosGL.m`, `WiniosCursor.c`, `WiniosGamepad.c`, `MetalBackgroundGate.m`). Its interface: `Madeira-Bridging-Header.h` and the headers it includes. |
+| Bundled files | `app/Madeira/`: the DLL farms (`aarch64-windows`, `arm64ec-windows`, `i386-windows`), `nls`, `compat`, `gl`, `vulkan`, `d3d12`, `x86_64-opengl`, `x86_64-vcruntime`, `i386-vcruntime`, `fonts-core`, `fonts-ja`, `fonts-arial`, `legal`, `licenses`, `prefix-template.tar.gz`, `cacert.pem`, `madeira-jit.js` (the debugger script). Wine Mono through `build/wine-mono/bundle.sh`. |
 | JIT helper extension | `app/MadeiraJITHelper/` (with its message format, `app/Madeira/JITBuiltInMessages.swift`), StikJIT (`akvavit/vendor/StikJIT`, built from source). |
 | SwiftSteam | `app/Madeira/SwiftSteam/` without `SteamSignInView.swift` (interface). |
 | Madeira Dock | `madeira-dock/` (`dockhost.exe`, in the DLL farm). |
@@ -82,11 +83,7 @@ Used as they are, like Wine or FEX. Each is a unit with an interface we call.
 ## Madeira's Swift, compiled in for now (to replace)
 
 Madeira's own app logic, compiled so the first game runs sooner. Each is to be
-replaced by our own code behind AkvavitKit's API. Unchanged, except for hooks
-marked `Akvavit:` that Madeira's app has too:
-
-- `JITPairing.swift`: the pairing name is the app's display name (Madeira's app:
-  "Madeira", ours: "Akvavit").
+replaced by our own code behind AkvavitKit's API.
 
 | File | What it does for us now | Replaced by |
 |---|---|---|
@@ -96,3 +93,18 @@ marked `Akvavit:` that Madeira's app has too:
 | `MadeiraConfig.swift` | `madeira.cfg` | our settings |
 | `SteamKeyValues.swift`, `SteamInstall.swift`, `SteamRuntime.swift`, `ExternalStorage.swift` | Steam file formats and paths, Valve's client files (SwiftSteam needs the first two) | our Steam support |
 | `WineMono.swift` | Wine Mono's presence and download | our own |
+
+## Our hooks in Madeira's files
+
+Each is marked `Akvavit:` in the file. Everything else in Madeira's files is as
+Madeira ships it.
+
+| File | Hook |
+|---|---|
+| `app/Madeira/JITSetup.swift`, `JITNetwork.swift` | JIT uses our VPN (`AkvavitTunnel`). |
+| `app/Madeira/JITPairing.swift` | The pairing name is the app's display name. |
+| `app/Madeira/DockInstallers.swift` | `.cmd` installers, "newer version installed" counts as done, runtimes the app supplies, "Copy Folders". |
+| `app/Madeira/SwiftSteam/Auth/` (`SteamCredentialAuth.swift`, `SteamQRAuth.swift`) | Sign-in polling survives the app going to the background. |
+| `app/Madeira/WineProcessBridge.m` | 32-bit MFC into `syswow64`. |
+| `build/ntdll-unix/virtual_ios.c` | Fixed-address file mappings in 32-bit programs (Anno 1602). |
+| `build/win32u-unix/sysparams_ios.c` | Colour modes at 32, 16 and 8 bits (Railroad Tycoon II). |

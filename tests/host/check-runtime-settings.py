@@ -49,7 +49,7 @@ def check(cond, what):
         failures.append(what)
 
 
-swift = config + '\n' + block(lib,'enum SyncEngine: String, CaseIterable, Identifiable') + r'''
+swift = config + '\nfunc L(_ text: String) -> String { text }   // Library.swift\'s lookup; English here\n' + block(lib,'enum SyncEngine: String, CaseIterable, Identifiable') + r'''
 var failed = 0
 func expect(_ cond: Bool, _ what: String) { print((cond ? "PASS: " : "FAIL: ") + what); if !cond { failed += 1 } }
 let docs = MadeiraConfig.documents!
@@ -128,7 +128,7 @@ check('return inproc == nil ? .fastsync : .wine' in engine, 'fastsync is the eng
 check('@State private var engine = SyncEngine.current' in settings and 'Picker("Sync engine"' in settings
       and 'SyncEngine.apply(choice)' in settings and 'ForEach(SyncEngine.allCases)' in settings,
       'Settings: the Sync engine picker writes through SyncEngine.apply')
-check(['Madsync', 'Fastsync (default)', 'Wine standard sync'] == re.findall(r'case \.\w+: return "([^"]+)"', engine),
+check(['Madsync', 'Fastsync (default)', 'Wine standard sync'] == re.findall(r'case \.\w+: return (?:L\()?"([^"]+)"', engine),
       'the picker offers Madsync, Fastsync (default) and Wine standard sync, in that order')
 check('"env.MADEIRA_FASTSYNC"' in settings.split('static let featuredKeys')[1].split(']')[0],
       'All settings leaves env.MADEIRA_FASTSYNC to the picker')
@@ -149,11 +149,12 @@ check('@State private var hold = ProMotionIntent.holdMaximum' in display
       and 'MadeiraConfig.set("env.MADEIRA_PROMOTE", on ? "1" : nil)' in display, 'display-rate hold writes env.MADEIRA_PROMOTE')
 check('static var holdMaximum: Bool { MadeiraConfig.flag("MADEIRA_PROMOTE", fallback: false) }' in fps,
       'display-rate hold is off by default')
-# Both sections sit inside the one MADEIRA_RUNTIME_SETTINGS block (each is also
-# wrapped in the Settings search filter, settingsShow(...), since main d5a8e0a).
-_rt = lib[lib.index('if MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") {'):]
-_rt = _rt[:_rt.index('\n            }\n')]
-check('DisplayRateSettings()' in _rt and 'RuntimeMemorySyncSettings(' in _rt,
+# One UI (Nov 10): the long Settings page is gone. The Display part and the Memory page are each
+# shown by the one switch (LibraryView.runtimeSettingsShown) on the Settings pages.
+_pages = (root / 'app/Madeira/SettingsPages.swift').read_text(encoding='utf-8')
+check('static var runtimeSettingsShown: Bool { MadeiraConfig.flag("MADEIRA_RUNTIME_SETTINGS") }' in lib
+      and 'if LibraryView.runtimeSettingsShown { DisplayRateSettings() }' in _pages
+      and 'case .memory: return LibraryView.runtimeSettingsShown' in _pages and 'RuntimeMemorySyncSettings(' in _pages,
       'MADEIRA_RUNTIME_SETTINGS=0 hides both sections')
 print('check-runtime-settings:', 'FAIL' if failures else 'PASS')
 sys.exit(1 if failures else 0)

@@ -242,7 +242,8 @@ check_tag() {
     scan "tag $short" < <(git cat-file -p "$t")
 }
 
-# Changed copies of Madeira's binary files in the index.
+# Changed copies of Madeira's binary files in the index: $1 is the Madeira commit,
+# $2 what the index is compared with.
 check_staged_binaries() {
     local added deleted path
     [[ "${AKVAVIT_ALLOW_BINARY:-}" == 1 ]] && return 0
@@ -250,7 +251,7 @@ check_staged_binaries() {
         [[ "$added" == - && "$deleted" == - ]] || continue
         git cat-file -e "$1:$path" 2>/dev/null || continue
         report "'$path' is Madeira's binary file, changed (a local build output?). Restore it with: git restore --staged --worktree '$path'"
-    done < <(git diff --cached --numstat -z --no-renames --diff-filter=M)
+    done < <(git diff --cached --numstat -z --no-renames --diff-filter=M "$2")
 }
 
 mode="${1:-}"
@@ -264,8 +265,18 @@ esac
 case "$mode" in
   --staged)
     if git rev-parse -q --verify HEAD >/dev/null; then base="$(upstream_base HEAD)"; else base="$UPSTREAM"; fi
-    check_staged_binaries "$base"
-    scan_changes "staged " "$base" diff --cached --raw -z --no-renames --no-abbrev --diff-filter=ACMRT
+    # A merge of one of Madeira's own versions: everything that differs from that
+    # version is ours, so all of it is checked, and only that. Any other merge is
+    # compared with HEAD, like an ordinary commit.
+    against=HEAD
+    if merging="$(git rev-parse -q --verify 'MERGE_HEAD^{commit}')" \
+        && git merge-base --is-ancestor "$merging" "$UPSTREAM" \
+        && git merge-base --is-ancestor "$base" "$merging"; then
+        base="$merging" against="$merging"
+    fi
+    git rev-parse -q --verify HEAD >/dev/null || against="$(git hash-object -t tree /dev/null)"
+    check_staged_binaries "$base" "$against"
+    scan_changes "staged " "$base" diff --cached --raw -z --no-renames --no-abbrev --diff-filter=ACMRT "$against"
     check_ident author "$(git var GIT_AUTHOR_IDENT | sed 's/>.*/>/')"
     check_ident committer "$(git var GIT_COMMITTER_IDENT | sed 's/>.*/>/')"
     ;;
