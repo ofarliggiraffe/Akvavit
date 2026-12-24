@@ -468,7 +468,21 @@ Back up the phone's `Documents/wine` and the working app first.
   - Valve's client files are SHA-256 pinned;
   - Madeira Dock passes the token to Steam in Wine through a protected,
     one-use file (readable by Windows programs in that session, as on a PC).
-  Madeira 0.3's newer Steam code has not been reviewed again.
+  Reviewed again 2026-12-24 for 0.3.2 (what changed since c2c1b03, read, not
+  tested), no concerns: sign-in, the Keychain protection and the token's
+  handoff to Dock are unchanged, every server is still Valve's, and Valve's
+  client files are still SHA-256 pinned. New, all off unless switched on, and
+  Akvavit switches none of them on:
+  - downloads from a PC on the same network (`SteamLANPeer.swift`; unencrypted
+    on that network, each piece checked against Steam's SHA-1; logs the PC's
+    name and address);
+  - Steam Friends through Dock (`MADEIRA_DOCK_PERSONA_STATE`, default Offline:
+    nothing is sent; on, friends' names and IDs go into a file on Windows' C:
+    during the game);
+  - several Steam accounts, beta codes (kept in the app's settings, not the
+    Keychain), Dock's web helper.
+  Madeira's Apple ID signing code is inside its pairing library, so its
+  addresses show up in our app binary, but no file that calls it is compiled.
   `akvavit/App/AkvavitSteamPoll.swift` keeps the sign-in polling alive while the app is in the
   background (approving in the Steam app used to end it).
 - **How others install Akvavit** (the user, 2026-11-03): an unsigned IPA,
